@@ -1039,6 +1039,7 @@ make emacs' dired mode better by adding some features on top of it.
     :ensure nil
     :commands (dired dired-jump)
     :config
+    (add-hook 'dired-mode-hook 'all-the-icons-dired-mode)
     (when (string= system-type "darwin")
       (let ((gls (executable-find "gls")))
         (when gls
