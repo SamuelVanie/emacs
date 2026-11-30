@@ -79,7 +79,8 @@
     gpt-6-luna
     gpt-6.2-sol
     kimi-k3
-    mai-code-1.1-flash)
+    mai-code-2
+    mai-code-2-flash)
   "Copilot model ids to expose in gptel.")
 
 (defvar my/gptel-copilot-reasoning-levels
@@ -94,17 +95,40 @@
 Keep explicit entries here for newer models; other unknown models use
 Chat Completions.  Known models use gptel's per-model capabilities.")
 
+;; GitHub's default-tier USD prices per million tokens, not cached-token
+;; prices or long-context rates.  Gemini 4 Carbon's promotional rate ends
+;; December 1, 2026; MAI Code 2 rates change May 17, 2027.  See:
+;; https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
+(defvar my/gptel-copilot-model-costs
+  '((gpt-6.1-terra 1 5)
+    (claude-haiku-5.5 0.1 0.5)
+    (claude-sonnet-5.5 2 10)
+    (gemini-4-hydrogen 1.5 7.5)
+    (gemini-4-carbon 2 10)
+    (gpt-5.3-codex 1.75 14)
+    (gpt-6-luna 0.1 0.5)
+    (gpt-6.2-sol 2 10)
+    (kimi-k3 3 15)
+    (mai-code-2 0.5 2.5)
+    (mai-code-2-flash 0.05 0.25))
+  "Copilot model IDs and their default input and output token prices.")
+
 (defun my/gptel-copilot-models ()
-  "Return Copilot specs with each model's supported API capabilities."
+  "Return Copilot specs with supported API capabilities and token prices."
   (mapcar (lambda (id)
-            (or (copy-tree (assq id gptel--gh-models))
-                (list id
-                      :description (format "Copilot model %s" id)
-                      :capabilities
-                      (append '(media tool-use)
-                              (when (memq id my/gptel-copilot-responses-model-ids)
-                                '(responses-api)))
-                      :mime-types '("image/jpeg" "image/png" "image/gif" "image/webp"))))
+            (let ((spec (or (copy-tree (assq id gptel--gh-models))
+                            (list id
+                                  :description (format "Copilot model %s" id)
+                                  :capabilities
+                                  (append '(media tool-use)
+                                          (when (memq id my/gptel-copilot-responses-model-ids)
+                                            '(responses-api)))
+                                  :mime-types '("image/jpeg" "image/png" "image/gif" "image/webp"))))
+                  (cost (assq id my/gptel-copilot-model-costs)))
+              (when cost
+                (setcdr spec (plist-put (cdr spec) :input-cost (nth 1 cost)))
+                (setcdr spec (plist-put (cdr spec) :output-cost (nth 2 cost))))
+              spec))
           my/gptel-copilot-model-ids))
 
 ;; Single backend; model ids are sent unmodified.
