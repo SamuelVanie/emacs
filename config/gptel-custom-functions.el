@@ -1,7 +1,6 @@
 ;; loads presets
 (load-file (format "%s%s/%s%s" user-emacs-directory "presets" "command_line" ".el"))
 (load-file (format "%s%s/%s%s" user-emacs-directory "presets" "repomap" ".el"))
-(load-file (format "%s%s/%s%s" user-emacs-directory "presets" "reviewer" ".el"))
 (load-file (format "%s%s/%s%s" user-emacs-directory "presets" "task_summarizer" ".el"))
 
 ;; load functions

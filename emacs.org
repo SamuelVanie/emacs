@@ -801,35 +801,6 @@ Some commands for completing meow, adding the ones I'm used to.
 
     (general-define-key
      :keymaps '(meow-normal-state-keymap meow-motion-state-keymap)
-     :prefix "="
-     "="		#'indent-region
-     "SPC"		#'point-to-register
-     "+"		#'increment-register
-     "M"		#'bookmark-set-no-overwrite
-     "N"		#'rectangle-number-lines
-     "a"		#'prepend-to-register
-     "b"		#'bookmark-jump
-     "c"		#'clear-rectangle
-     "d"		#'delete-rectangle
-     "f"		#'frameset-to-register
-     "g"		#'insert-register
-     "j"		#'jump-to-register
-     "k"		#'kill-rectangle
-     "l"		#'bookmark-bmenu-list
-     "m"		#'bookmark-set
-     "n"		#'number-to-register
-     "o"		#'open-rectangle
-     "r"		#'copy-rectangle-to-register
-     "s"		#'copy-to-register
-     "t"		#'string-rectangle
-     "w"		#'window-configuration-to-register
-     "y"		#'yank-rectangle
-     "z"		#'append-to-register
-     "M-w"	#'copy-rectangle-as-kill
-     )
-
-    (general-define-key
-     :keymaps '(meow-normal-state-keymap meow-motion-state-keymap)
      :prefix "~ s"
      "n" #'smerge-vc-next-conflict
      "p" #'smerge-prev
@@ -1029,6 +1000,22 @@ Permit to expand region quickly, making it less painful to mark some region.
      "^" #'expreg-contract))
 #+end_src
 
+
+** Folding
+
+Fold whatever you want with the same binding
+
+#+begin_src emacs-lisp
+  (use-package kirigami
+    :straight t
+    :init
+    (kirigami-global-mode 1)
+    :config
+    (general-define-key
+     :keymaps '(meow-normal-state-keymap meow-motion-state-keymap)
+     :prefix "="
+     "=" #'kirigami-toggle-fold))
+#+end_src
 
 ** Dired
 
