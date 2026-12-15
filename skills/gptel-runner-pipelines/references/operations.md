@@ -112,21 +112,13 @@ both extension APIs, record-decision, and forget-run do accept object or ID.
 
 ## Inspect and determine success
 
-Open `M-x gptel-runner-show-dashboard`. On an agent row, `RET` opens pending
-tool approvals first, otherwise its editable chat. `? v` opens the chat directly.
-On a run or Elisp row `RET` opens its journal. Use `? m` for
-handoffs, questions, and replies, or `? j` for child discussions and delegated
-worker transcripts. Selecting a node filters the view to that node. Use `? e`
-for events and `? v` to visit the selected node's worker chat. Press `g` to
-refresh and `q` to quit. The action menu enables controls for the selected row.
-An indirect clone of a node chat or child transcript is a read-only view; send
-requests from the base node chat. Closing that view does not stop its live work.
+In `M-x gptel-runner-show-dashboard`, `RET` prioritizes pending approvals and
+available final results, then opens the node chat or journal. Use `? v` for
+the chat, `? m` for messages, `? j` for child transcripts and `? e` for events.
+Send from the base node chat. Ordinary indirect clones are read-only.
 
-For a background invocation, `RET` opens pending approvals first, otherwise a
-published local chat copy; `? v` opens the chat directly. Send
-feedback to the worker from its waiting node row with `? f`. The
-[jobs skill](../../gptel-runner-jobs/SKILL.md) covers remote controls. A local
-run ID alone does not identify a background invocation.
+Background chats are local copies. Use the [jobs skill](../../gptel-runner-jobs/SKILL.md)
+for worker commands and invocation IDs.
 
 For a compact status read (the `grp-*` keys/ID belong to the starter):
 
@@ -155,7 +147,7 @@ Inspect only the evidence needed for the next decision:
 | Decision log and previous goals/results | `(gptel-runner-decisions my-run)`, `(gptel-runner-continuations my-run)` |
 | Current node state and accepted outcome, including after recovery | `(gptel-runner-node-outcome my-run 'grp-review)`; see [node APIs](runner-api.md#node-traversal-and-outcomes) |
 | Historical/current calls | `(gptel-runner-run-calls my-run)`; select by `gptel-runner-call-id` and `gptel-runner-node-id` of `gptel-runner-call-node` |
-| Selected call details | `gptel-runner-call-state`, `-workspace`, `-prompt`, `-result`, `-error`, `-request-attempt`, `-buffer` accessors |
+| Selected call details | `gptel-runner-call-state`, `-workspace`, `-prompt`, `-result`, `-error`, `-request-attempt`, `-iteration`, `-buffer` accessors |
 | Failure chronology | `(gptel-runner-run-events my-run)`; select recent relevant events using `gptel-runner-event-type`, `-node-id`, `-call-id`, `-data` |
 
 The named-value, node outcome/state/result/error, and artifact readers also
@@ -202,15 +194,16 @@ recording decisions, interactive wrappers use the selected dashboard row.
 | Need / eligible state | Lisp API | Dashboard / effect |
 | --- | --- | --- |
 | Planned acceptance before advancing | Step `:pause-after t` | The submitted handoff waits for human approval before parsing and saving |
-| Correct one unfinished call now | `(gptel-runner-pause-call call &optional reason)` | `p`, `gptel-runner-dashboard-pause-call`; retain live continuation |
+| Redirect a running gptel node | `(gptel-runner-steer call text)` | `S` queues instructions for the next request after pending tools and approvals. Pause or cancellation drops undelivered steering. |
+| Stop a call for review | `(gptel-runner-pause-call call &optional reason)` | `p`, `gptel-runner-dashboard-pause-call`; retain live continuation |
 | Send feedback to a waiting gptel call | `(gptel-runner-gptel-feedback call text)` | `f` sends a turn. An open discussion can hand off. A human approval gate waits for acceptance. |
 | Accept human-reviewed call output | `(gptel-runner-complete-call-from-buffer &optional result call)` | `a`, `gptel-runner-dashboard-complete-call`; parser/validator still apply |
 | Stop all work for a longer wait | `(gptel-runner-pause-run run &optional reason)` | `P`, `gptel-runner-dashboard-pause-run`; named workflow, stop duration clock, queue snapshot |
 | Restart a paused run | `(gptel-runner-resume-run run &optional feedback callback)` | `r`, `gptel-runner-dashboard-resume-run`; completed nodes kept, unfinished work restarts |
 | Retry same goal after failed/blocked/stalled/cancelled outcome | `(gptel-runner-retry run &key from-node feedback callback)` | `t`, `gptel-runner-dashboard-retry-run`; safe checkpoint |
 | Rerun an executed agent or Elisp node in an unsuccessful run | Same retry API with `:from-node 'node-id` | `T`, `gptel-runner-dashboard-retry-node` on a call row; invalidate node and dependent sequence work |
-| Rerun the entire finished workflow with its current goal | `(gptel-runner-rerun run &key reset-budget callback)` | `R` starts at the root, retains chats and inputs, and resets consumed budget by default |
-| New observation/goal after terminal outcome | `(gptel-runner-continue run observation &key reset-budget additional-requests additional-calls additional-duration callback)` | `c`, `gptel-runner-dashboard-continue-run`; new cycle after success, checkpoint after other outcomes |
+| Start over after a terminal outcome | `(gptel-runner-rerun run &key in-place reset-budget callback)` | `R` creates an independent run. Retain the returned run. |
+| Revise the goal after a terminal outcome | `(gptel-runner-continue run observation &key context reset-budget additional-requests additional-calls additional-duration callback)` | `c` starts a new cycle after success or resumes the checkpoint otherwise. |
 | Add run capacity while running/paused, or recover run-budget failure | `(gptel-runner-extend run &key additional-requests additional-calls additional-duration callback)` | `b`, `gptel-runner-dashboard-extend-run`; cumulative use retained |
 | Recover an exhausted repeat in a failed run | `(gptel-runner-extend-repeat run node-id additional-iterations &key additional-requests additional-calls additional-duration callback)` | Evaluate Lisp; no dedicated repeat-extension menu command |
 | Cancel one call / whole run | `(gptel-runner-abort-call call &optional reason)` / `(gptel-runner-abort-run run &optional reason)` | `k` / `K`, `gptel-runner-dashboard-abort-call` / `-abort-run` |
@@ -273,16 +266,16 @@ starter's reviewer and its dependent work:
  :callback #'my/pipeline-finished)
 ```
 
-Plain retry keeps the goal, completed prerequisites, saved results, and cumulative
-budget usage. A completed body that blocked or stalled a repeat restarts as a whole,
-including the implementer. `:from-node` must name an **executed agent or Elisp step
-ID** in the workflow body, not an agent name, repeat/container, skipped branch,
-call ID, or run-finalizer node. It clears that node's
-saved result and later sequence results; earlier results and independent successful
-parallel siblings survive. Enclosing repeat history/counters survive, and completing
-the retried body consumes another iteration. Downstream subtrees that are invalidated
-restart their own loop state/results. Selecting an old call does not rewind to its
-historical iteration. Check remaining capacity before any retry.
+Plain retry keeps the goal, completed work and cumulative usage. Successful
+parallel joins retain even their failed child outcomes. Retry or resume
+finishes an interrupted repeat body before rechecking `:until`. A completed
+body that blocked or stalled restarts as a whole on plain retry.
+
+`:from-node` selects an executed agent or Elisp step ID in the workflow body.
+It invalidates that step and later sequence work, restoring displaced values
+for shared output keys when available. Older snapshots can lack those values.
+Independent successful siblings and enclosing repeat history survive.
+Selecting a historical call retries the current iteration.
 
 Retry `:feedback` reaches the selected agent's next prepared prompt, or the next
 agent prompt when no node was specified or an Elisp step was selected.
@@ -303,11 +296,11 @@ or prompt function reads it. No new decision changes already prepared/running ca
 If conflicting work is still active, stop or finish it deliberately before dispatching
 dependent work. Keep workspace/revision identity attached to all retained evidence.
 
-Use `(gptel-runner-rerun my-run)` or `? R` on any terminal run to execute
-from the first node with the same goal, inputs, recorded decisions, and chats.
-It archives named outputs and individual node outcomes in
-`(gptel-runner-continuations my-run)`. The default resets consumed budget under
-the configured limits. Pass `:reset-budget nil` to share the remaining allowance.
+`(setq new-run (gptel-runner-rerun my-run))` or `? R` starts a separate run
+with the same workflow, goal, launch inputs, context, workspace, driver and
+limits. It gets fresh chats, decisions, outputs, counters and snapshot identity.
+Use `:in-place t` to keep chats and decisions and archive outputs in the
+original run. Only that mode accepts `:reset-budget nil` to retain usage.
 
 For a terminal run, a new observation can become the goal:
 
@@ -328,7 +321,8 @@ replan path before implementation; do not call continue and hope to repair conte
 after it has already dispatched. Re-registering a workflow does not retrofit its
 definition into an existing run.
 
-The observation replaces `gptel-runner-run-goal`; previous goal and observation
+Optional `:context` appends run-wide sources in the same format as at start.
+The observation replaces `gptel-runner-run-goal`. Previous goal and observation
 are also injected into subsequent ordinary prompts. Keep unchanged requirements
 in the canonical brief. Calls, events, decisions, manually stored context, and
 `gptel-runner-continuations` remain. Budgets stay cumulative unless explicitly
@@ -348,10 +342,9 @@ seconds. Nil limits stay unlimited. For authorized additional capacity:
 
 While running/paused, this updates limits in place without resetting work or
 resuming a paused run. A duration extension replaces the active deadline timer
-while retaining consumed time. After run-budget failure, extend restarts from
-the checkpoint; increase **every** exhausted finite budget. It does not fix a
-parser/provider failure or repeat exhaustion. Inspect terminal data and consumed
-limits instead of repeatedly issuing retry.
+while retaining consumed time. After a budget failure or a provider error that
+consumed the last call or request, increase **every** exhausted finite budget
+to restart at the checkpoint. Fix the underlying cause first.
 
 For a failed repeat that reached its effective `:max`:
 
@@ -446,9 +439,9 @@ tool approvals, timers, and live child workers end with their Emacs process.
 
 The runner exclusively owns these chats even with global
 `gptel-agent-session-mode` enabled and even before a run is saved. Use runner
-sessions for recovery. A compatible gptel-agent preserves native assistant/tool
-boundaries and chat settings through its serializer. Plain gptel uses its own
-chat format. Older snapshots retain only the data they originally recorded;
+sessions for recovery. Runner can reopen plain gptel chats without Agent.
+Saved Agent tools resolve on demand when installed. Check missing-tool
+warnings before resuming. Enabled delegation requires compatible supervision. Older snapshots retain only the data they originally recorded;
 inspect the restored completion mode and available transcripts before recovery.
 Keep saved outcomes and context readable as Lisp data. A mode-`0600` snapshot
 may contain prompts, tool outputs, and drafts. A background invocation's

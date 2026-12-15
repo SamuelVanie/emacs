@@ -156,9 +156,10 @@
       (should (eq (gptel-runner-run-state run) 'cancelled))
       (should-not (gptel-runner-get run 'report))
       (gptel-runner-fake-queue driver 'grp-minimal-reader '(:value "Verified report"))
-      (gptel-runner-rerun run)
+      (setq run (gptel-runner-rerun run))
       (should (eq (gptel-runner-run-state run) 'succeeded))
-      (should (equal id (gptel-runner-run-id run)))
+      (should-not (equal id (gptel-runner-run-id run)))
+      (should (eq (gptel-runner-run-state (gptel-runner-find-run id)) 'cancelled))
       (should (equal "Inspect imports" (gptel-runner-run-goal run)))
       (should (equal "Verified report"
                      (gptel-runner-read-artifact run (gptel-runner-get run 'report)))))))

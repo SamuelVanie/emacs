@@ -160,12 +160,8 @@
   (eq (plist-get (gptel-runner-get run 'grp-review) :verdict) 'blocked))
 
 (defun grp/progress-key (run)
-  "Compare normalized findings and available workspace diff for RUN."
-  ;; The bundled diff helper covers unstaged tracked changes in .git directories.
-  ;; It still reads the RUN workspace, not agent-step workspace overrides.
-  ;; For overrides, other artifact types, staged/untracked files, or worktrees,
-  ;; replace it with relevant content/test-state digests for the actual targets.
-  ;; Never use round number as progress.
+  "Compare normalized findings and Git worktrees used by RUN."
+  ;; Include a task-specific digest here if progress lives outside Git.
   (gptel-runner-review-diff-progress-key run 'grp-review))
 
 (gptel-runner-defworkflow grp-intent-preserving

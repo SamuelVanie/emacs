@@ -36,7 +36,7 @@ Useful manifest fields:
 | `:phase`, `:worker-state`, `:worker` | Ownership lifecycle; phases are `starting`, `open`, `closing`, `closed`. |
 | `:state`, `:reason`, `:error` | Pipeline or worker outcome. Reason/error are not guaranteed for every failure; inspect calls and events too. |
 | `:created-at`, `:started-at`, `:finished-at`, `:heartbeat` | Available timing data. A stale timestamp alone is not proof the owner died. |
-| `:calls`, `:interactions` | Compact call history and currently pending tool interactions. |
+| `:calls`, `:interactions` | Compact calls and pending `tool-approval` or `question` interactions. |
 | `:outputs`, `:outputs-file`, `:nodes-file`, `:artifacts` | Named value keys, their data file, node outcomes file, and retained artifact descriptors. |
 
 Run states include running/paused and terminal succeeded/failed/blocked/stalled/
@@ -61,7 +61,7 @@ state while still open/closing is not permission to remove its worker service.
 ```
 
 Call descriptors include `:id`, `:epoch`, `:node`, `:kind`, `:agent`, `:state`,
-`:generation`, timing, `:attempts`, and `:record`. For a published node chat,
+`:generation`, `:iteration`, timing, `:attempts`, and `:record`. For a published node chat,
 `:chat` and `:chat-format` identify its saved conversation. `:children` lists
 captured child records with IDs, kinds, parent IDs and their published chat
 fields. Older call records may only provide a text `:transcript`.
@@ -84,25 +84,10 @@ never `load` it. Prefer public readers or dashboard views. For published
 artifacts use `gptel-runner-artifact-file`; it validates registration, readability,
 and containment. Do not rebuild its path checks in each pipeline.
 
-Publication uses the same core functions locally and in workers:
-
-```elisp
-;; In a pipeline step: return this and use :save-as 'report.
-(gptel-runner-write-artifact run "report.txt" report-text "text/plain")
-;; Copy an existing file when that is the actual source.
-(gptel-runner-publish-artifact run "report" report-file "text/plain")
-;; In the editor, after refreshing the invocation record:
-(gptel-runner-read-artifact invocation (gptel-runner-get invocation 'report))
-```
-
-Both publishers return `(:name ... :file ... :media-type ... :epoch ...
-:published-at ...)`. Files are retained independently of their sources; names
-append distinct versions. The worker supplies invocation storage automatically.
-Snapshots preserve the registry across recovery, and new workers publish with
-the new epoch. Files are separate from checkpoints and survive run completion.
-Use the [shared output contract](../../gptel-runner-pipelines/references/runner-api.md#managed-outputs-in-every-launch-mode)
-for storage lifetime and context handoffs. No worker-specific branch belongs in
-pipeline output code.
+Read a published report with
+`(gptel-runner-read-artifact invocation (gptel-runner-get invocation 'report))`.
+Use the [same publishers and readers](../../gptel-runner-pipelines/references/runner-api.md#managed-outputs-in-every-launch-mode)
+in local and background workflows.
 
 ## Submit a command and inspect its receipt
 
@@ -119,7 +104,9 @@ pipeline output code.
 a record or ID and returns a queued receipt. Arguments are a data-only keyword
 plist with no duplicate or unsupported keys. Submission validates the schema;
 the worker checks ownership, current call identity, and operation state.
-An accepted schema does not guarantee the operation can be applied.
+At startup the worker processes queued commands in order before dispatch.
+Pause holds the first step. Cancel skips the body but honors explicit
+`:on-cancel 'finalize` cleanup. Stale controls can be rejected.
 
 | Receipt `:status` | Meaning |
 | --- | --- |
@@ -153,16 +140,19 @@ observed call). Node IDs are symbols, strings, or integers, as used by the workf
 | `resume` | Optional `:feedback` string | Resume a paused run; feedback reaches the next unfinished prompt. |
 | `cancel` | None | Abort the run. Disabling its schedule is separate. |
 | `retry` | Optional `:from-node`, `:feedback` | Retry at the safe checkpoint, or from an executed agent or Elisp node. Select by node ID, not a historical call ID. Does not change the goal. |
-| `rerun` | Optional `:reset-budget` t/nil | Restart any terminal run from the first node under the same invocation, goal, inputs, decisions, and chats. Archive prior workflow outputs and node outcomes. Consumed budget counters reset by default. Pass nil to share the remaining budget. |
-| `continue` | Required nonempty `:observation`; optional `:reset-budget` t/nil and budgets | Continue a terminal run with the observation as a new goal. Success starts a new cycle; an unsuccessful run retains completed stages and restarts its checkpoint. |
-| `extend` | Budgets; provide at least one | Increase finite budgets of running/paused work, or restart budget-failed work after extending every exhausted limit. |
+| `rerun` | Optional `:reset-budget` t/nil | In-place restart with existing chats and decisions. Counters reset unless nil. For a separate invocation use `gptel-runner-job-rerun`. |
+| `continue` | Required `:observation` string, optional `:context` list of nonblank strings, `:reset-budget` and budgets | Replace the goal and append context. Success starts a new cycle. Other terminal outcomes resume at the checkpoint. |
+| `extend` | Budgets | Increase live limits or restart after increasing every exhausted budget, including a provider failure on the last call or request. |
 | `extend-repeat` | Required `:node`, `:additional-iterations`; optional budgets | Restart a failed run whose named repeat exhausted its iteration limit. Does not change the saved workflow. |
 | `decision` | Required nonempty `:text`; optional `:reason` string | Record an accepted decision and rationale for future prompts. |
 | `pause-call` | Call address | Suspend one active call for human feedback. |
 | `cancel-call` | Call address | Cancel the selected call; enclosing workflow policy determines propagation. |
+| `steer` | Call address, `:generation`, nonblank `:text` | Queue instructions for the active agent's next request after pending tools. |
+| `answer` | Call address, `:generation`, `:interaction-id`, `:answers` | Supply one nonblank string per question in order for a `:kind question` batch. |
+| `cancel-questions` | Call address, `:generation`, `:interaction-id` | Dismiss only that question batch and let the agent continue. |
 | `feedback` | Call address and required nonblank `:feedback` string | Send a turn to the worker chat of a paused/waiting-feedback call. An open discussion can hand off or ask the preceding node. At a human review gate the revision waits for acceptance. |
-| `accept` | Call address, optional `:result` string | Accept a paused/waiting-feedback call. Omission/nil uses the latest response or retained handoff. A nonblank result is required. Wait for any active feedback to finish. |
-| `approve` | Call address, required `:interaction-id`, optional `:generation`, `:allow-outside` | Approve that pending tool interaction. Include its observed generation. Use `:allow-outside t` only for an eligible outside-path request when the user authorizes remembered access. |
+| `accept` | Call address, optional `:result` string | Accept a paused/waiting-feedback call. Wait for feedback to finish. Default to the panel's last complete proposal, excluding partial replies and drafts. |
+| `approve` | Call address, `:interaction-id`, optional `:generation` and one grant | Send the observed generation. For remembered access choose `:allow-folder` from `:outside-folders` or `:allow-outside t`, never both. |
 | `approve-all` | Call address, required `:interaction-ids` and `:generation`, optional `:allow-outside` | Approve exactly the displayed set of distinct pending IDs for this call. The optional grant applies to eligible conversations in that set. |
 | `deny` | Call address, required `:interaction-ids` and `:generation` | Decline exactly these distinct pending requests, returning tool-denial results to their source conversations so the agents can continue. Does not cancel the node. |
 | `reject` | Call address, required `:interaction-id`, optional `:generation` | Reject the interaction and cancel the owning call and its descendants. |
@@ -221,13 +211,10 @@ continue that discussion or `accept` to submit its current answer. At an
 explicit human gate (for example `:pause-after t`), use `feedback` for a
 revision and `accept` when ready. Whole-run `resume` schedules unfinished work.
 
-An outside-path grant applies only to the conversations owning the selected
-eligible requests, but covers **all local outside paths**, including subsequent
-mutations, not just the paths displayed for approval. It ends on pause,
-completion, restart, directory change, or
-revocation and is not saved in checkpoints. Other nodes and future children do
-not inherit it. Tool argument policies, other confirmations, and file reviews
-still apply.
+Omit both grants for one-time approval. Remembering a folder covers its
+subtree. All-path access covers every local outside path, including writes.
+Grants apply to the requesting conversation only, expire on pause, completion,
+restart, directory change or revocation, and leave tool policies and reviews active.
 
 ## Worker recovery
 
@@ -254,15 +241,18 @@ for the new epoch before addressing calls or approvals.
 
 Use `resume` for interrupted work restored as paused, `retry` for a retryable
 failure, and `extend` or `extend-repeat` for the appropriate exhausted limit.
-For a terminal run, `rerun` uses the existing goal and `continue` takes a new
-one. Launching the job again with `gptel-runner-job-run` creates an independent
-invocation using the supplied job configuration. That is also the recovery path
-after fixing initialization when startup failed before the first checkpoint.
+Choose the source deliberately.
 
-`launch-uncertain` means startup cancellation could not be confirmed. Its
-reservation remains held deliberately. Use launchd diagnostics/reaping to
-confirm the exact worker service is absent; do not delete locks or create a
-duplicate job to bypass ownership.
+- `(gptel-runner-job-rerun invocation)` or `? R` starts a separate invocation
+  from a closed pipeline outcome, reusing the captured job and inputs with
+  the latest goal, context and limits. It leaves the old checkpoint intact.
+- `(gptel-runner-job-command invocation 'rerun)` restarts in place.
+- `(gptel-runner-job-run job-id)` uses the latest saved definition, including
+  after correcting a startup failure that left no checkpoint.
+
+For `launch-uncertain` or abandoned startup, refresh the jobs view. Runner
+can release the reservation once it confirms the worker service is absent.
+Never bypass unresolved ownership by deleting locks or duplicating the job.
 
 ## Dashboard access
 
@@ -271,13 +261,13 @@ a background run or node row for these actions.
 
 | Keys | Action |
 | --- | --- |
-| `RET` | Open worker controls on a run or a node with pending approvals; otherwise open the node's published chat when available. An editable **Local chat copy** keeps ordinary sends and edits in the editor. Older text transcripts open read-only. |
+| `RET` | Open pending interactions first, then a successful final result when available, otherwise the published chat or worker controls. |
 | `? v` | Open the node's published chat directly, including when approvals are pending. Use worker commands to change the running invocation. |
 | `? m` / `? j` | Inspect handoffs, questions, and replies / open a child transcript. On a run row these span the invocation. On a node row they are scoped to that node. Discussion chats can be reopened as local copies. Delegated worker transcripts are read-only. |
 | `? w` | Open worker controls for the selected row. In the panel, `y` approves and `d` denies the request at point or requests in the active region; `a` approves all shown and `D` denies all shown. `A` also grants all local outside paths to eligible requesting conversations. Denial lets the agent continue; **Reject & cancel node** cancels it. |
-| `? f` / `? a` | Send feedback to the worker / accept the waiting node's answer. These act on the workflow. |
+| `? S` / `? f` / `? a` | Steer a running node, send feedback to a waiting node, or accept its answer. |
 | `? P` / `? r` / `? K` | Pause, resume, or cancel the invocation. |
-| `? t` / `? R` / `? c` | Retry a safe checkpoint or selected node, rerun the whole workflow with its current goal, or continue with a new goal. |
+| `? t` / `? R` / `? c` | Retry a checkpoint or node, start a separate invocation, or continue with a new goal and optional context. |
 | `? h` / `? o` / `? A` | Inspect command receipts, saved outputs, or a published artifact. |
 
 For automation, use `gptel-runner-job-command` with explicit data and inspect

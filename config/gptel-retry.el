@@ -51,6 +51,12 @@ permanent request-state errors."
 (defvar-local smv/gptel-retry-generation 0
   "Generation used to invalidate retries belonging to older requests.")
 
+(defvar-local smv/gptel-retry--fsm nil
+  "Most recently submitted chat request that owns this buffer's retries.")
+
+(defvar-local smv/gptel-retry--start nil
+  "Beginning of the submitted prompt's accessible text or active region.")
+
 (defun smv/gptel-retry--http-status (info)
   "Return INFO's HTTP status as an integer, or nil.
 
@@ -94,7 +100,9 @@ ATTEMPT starts at one for the first retry."
   (when (timerp smv/gptel-retry-timer)
     (cancel-timer smv/gptel-retry-timer))
   (setq smv/gptel-retry-timer nil
-        smv/gptel-retry-attempt 0)
+        smv/gptel-retry-attempt 0
+        smv/gptel-retry--fsm nil
+        smv/gptel-retry--start nil)
   ;; Invalidate callbacks that may already have started.
   (cl-incf smv/gptel-retry-generation))
 
@@ -108,105 +116,85 @@ user-initiated request."
   (setq smv/gptel-retry-timer nil
         smv/gptel-retry-attempt 0))
 
-(defun smv/gptel-retry-request (fsm)
-  "Retry a transient failed request represented by FSM.
+(defvar smv/gptel-retry--resending nil
+  "Bound while starting another attempt for the current chat request.")
 
-Retries use bounded exponential backoff with jitter.  Permanent HTTP failures
-are reported without retrying."
+(defun smv/gptel-retry--track-request (&optional _prompt &rest arguments)
+  "Remember the transcript boundary when a new chat request is submitted."
+  (when-let* ((fsm (plist-get arguments :fsm))
+              ((memq #'smv/gptel-retry-request
+                     (alist-get 'ERRS (gptel-fsm-handlers fsm))))
+              ((not (plist-get arguments :dry-run))))
+    (with-current-buffer (or (plist-get arguments :buffer) (current-buffer))
+      (unless smv/gptel-retry--resending (smv/gptel-retry-cancel))
+      (setq smv/gptel-retry--fsm fsm
+            smv/gptel-retry--start
+            (copy-marker (if (use-region-p) (region-beginning) (point-min)))))))
+
+(defun smv/gptel-retry--resend (buffer fsm end generation)
+  "Resend FSM in BUFFER through its transcript END for GENERATION."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and (= generation smv/gptel-retry-generation)
+                 (eq fsm smv/gptel-retry--fsm)
+                 smv/gptel-retry-timer)
+        (setq smv/gptel-retry-timer nil)
+        (when (and (eq (gptel-fsm-state fsm) 'ERRS)
+                   (eq (marker-buffer end) buffer)
+                   (eq (marker-buffer smv/gptel-retry--start) buffer)
+                   (<= smv/gptel-retry--start end))
+          (condition-case err
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  ;; gptel-send normally advances over the word or punctuation
+                  ;; at point.  Bound both its history reader and output marker
+                  ;; to the transcript: even a same-line draft stays outside.
+                  (narrow-to-region smv/gptel-retry--start end)
+                  (goto-char (point-max))
+                  (let ((mark-active nil) (smv/gptel-retry--resending t))
+                    (gptel-send))))
+            (error
+             (smv/gptel-retry-reset)
+             (message "gptel: retry could not be started: %s"
+                      (error-message-string err)))))))))
+
+(defun smv/gptel-retry-request (fsm)
+  "Schedule a bounded retry for the chat request FSM after a transient error."
   (let* ((info (gptel-fsm-info fsm))
          (buffer (plist-get info :buffer))
-         (position (plist-get info :position))
+         ;; :position normally stays at the *beginning* of the response.
+         (end (or (plist-get info :tracking-marker) (plist-get info :position)))
          (status (smv/gptel-retry--http-status info)))
-    (cond
-     ((not (buffer-live-p buffer))
-      (message "gptel: request failed, but its source buffer no longer exists"))
-
-     ((not (smv/gptel-retry--retryable-p status))
+    (when (and (buffer-live-p buffer) (markerp end) (eq (marker-buffer end) buffer))
       (with-current-buffer buffer
-        (smv/gptel-retry-reset))
-      (message "gptel: not retrying non-transient HTTP error %s"
-               (or status "unknown")))
-
-     (t
-      (with-current-buffer buffer
-        (if (>= smv/gptel-retry-attempt smv/gptel-retry-maximum-attempts)
-            (progn
-              (smv/gptel-retry-reset)
-              (message
-               "gptel: giving up after %d retries%s"
-               smv/gptel-retry-maximum-attempts
-               (if status
-                   (format " (last HTTP status %d)" status)
-                 " (last failure was a transport error)")))
-
-          (cl-incf smv/gptel-retry-attempt)
-
-          ;; Replace an already scheduled retry rather than allowing duplicate
-          ;; callbacks to resend the same request.
-          (when (timerp smv/gptel-retry-timer)
-            (cancel-timer smv/gptel-retry-timer))
-
-          (let* ((attempt smv/gptel-retry-attempt)
-                 (delay (smv/gptel-retry--delay attempt))
-                 (generation smv/gptel-retry-generation)
-                 ;; Copy the marker because the FSM's marker may subsequently
-                 ;; be changed or discarded.
-                 (marker
-                  (cond
-                   ((markerp position) (copy-marker position))
-                   ((integer-or-marker-p position)
-                    (copy-marker position))
-                   (t nil))))
-            (setq
-             smv/gptel-retry-timer
-             (run-at-time
-              delay nil
-              (lambda (buf pos expected-generation retry-number)
-                (unwind-protect
-                    (when (buffer-live-p buf)
-                      (with-current-buffer buf
-                        (setq smv/gptel-retry-timer nil)
-                        ;; Do not resend an obsolete request after retry state
-                        ;; has been cancelled or replaced.
-                        (when (= expected-generation
-                                 smv/gptel-retry-generation)
-                          (when (and (markerp pos)
-                                     (eq buf (marker-buffer pos)))
-                            (goto-char pos))
-                          (message
-                           "gptel: retrying request now (attempt %d/%d)"
-                           retry-number
-                           smv/gptel-retry-maximum-attempts)
-                          (condition-case err
-                              (gptel-send)
-                            (error
-                             ;; Errors thrown synchronously by `gptel-send'
-                             ;; do not necessarily reach the ERRS FSM handler.
-                             ;; Reset here rather than creating a timer loop.
-                             (smv/gptel-retry-reset)
-                             (message
-                              "gptel: retry could not be started: %s"
-                              (error-message-string err)))))))
-                  (when (markerp pos)
-                    (set-marker pos nil))))
-              buffer marker generation attempt))
-
-            (message
-             "gptel: transient%s failure; retry %d/%d scheduled in %.1fs"
-             (if status (format " HTTP %d" status) " transport")
-             attempt
-             smv/gptel-retry-maximum-attempts
-             delay))))))))
+        (when (and (eq fsm smv/gptel-retry--fsm)
+                   (plist-get info :error) (not smv/gptel-retry-timer))
+          (cond
+           ((not (smv/gptel-retry--retryable-p status))
+            (smv/gptel-retry-reset)
+            (message "gptel: not retrying non-transient HTTP error %s" status))
+           ((>= smv/gptel-retry-attempt smv/gptel-retry-maximum-attempts)
+            (message "gptel: giving up after %d retries" smv/gptel-retry-attempt))
+           (t
+            (let* ((attempt (cl-incf smv/gptel-retry-attempt))
+                   (delay (smv/gptel-retry--delay attempt)))
+              (setq smv/gptel-retry-timer
+                    (run-at-time delay nil #'smv/gptel-retry--resend
+                                 buffer fsm (copy-marker end) smv/gptel-retry-generation))
+              (message "gptel: transient failure; retry %d/%d scheduled in %.1fs"
+                       attempt smv/gptel-retry-maximum-attempts delay)))))))))
 
 ;; Install without adding duplicate handlers when the configuration is
 ;; evaluated more than once.
 (cl-pushnew #'smv/gptel-retry-request
             (alist-get 'ERRS gptel-send--handlers))
 
+(defun smv/gptel-retry-cancel-on-abort (buffer)
+  "Cancel pending retries for the BUFFER being aborted."
+  (with-current-buffer (or buffer (current-buffer)) (smv/gptel-retry-cancel)))
 
-(defun smv/gptel-retry-cancel-on-abort (&rest _)
-  "Cancel pending retry state before `gptel-abort' runs."
-  (smv/gptel-retry-cancel))
+(advice-add 'gptel-request :before #'smv/gptel-retry--track-request)
+(advice-add 'gptel-abort :before #'smv/gptel-retry-cancel-on-abort)
 
-;; Avoid installing the advice more than once when reloading the config.
-(unless (advice-member-p #'smv/gptel-retry-cancel-on-abort #'gptel-abort) (advice-add #'gptel-abort :before #'smv/gptel-retry-cancel-on-abort))
+;;; gptel-retry.el ends here

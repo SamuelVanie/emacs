@@ -51,9 +51,9 @@ Use Elisp steps for local operations and transformations with outputs. A planned
 human gate is an agent step with `:pause-after t`; there is no standalone gate node.
 
 Agent registration also supports `:context`, `:parser`, `:validator`, `:schema`,
-`:retry-policy`, and `:metadata`. Schema is registered on the agent; do not assume
-an unrecognized step keyword takes effect. Presets and tools must actually exist;
-use [preset discovery](presets.md) before selecting them. Registration stores the
+`:retry-policy`, and `:metadata`. A registered `:schema` takes precedence over
+the chat or preset schema. Check that the required presets and tools exist
+with [preset discovery](presets.md). Registration stores the
 preset reference but does not prove it exists or that its dependencies resolve.
 The gptel adapter accepts a preset symbol or an inline preset plist. A non-nil
 step parser/validator overrides the registered one; nil falls back to it, rather
@@ -389,12 +389,10 @@ for overlapping parent/child trees, shared Git state, or external resources.
 Order conflicting work explicitly. `isolated` creates no isolation and does not
 count as a writer for this lock; use `write` with separately provisioned worktrees.
 
-The bundled `gptel-runner-workspace-diff-key` still reads the **run** workspace.
-It hashes `git diff --no-ext-diff` only when `.git` is a directory: staged-only
-changes, untracked files, and Git worktrees with a `.git` file are not covered.
-For progress across overridden workspaces, compute a stable digest of relevant
-artifacts/tests from each directory; do not mistake an unchanged default-root diff
-for stalled work elsewhere. For external admission hooks, see
+`gptel-runner-workspace-diff-key` covers each distinct Git worktree used
+by the run and explicit step workspaces, including HEAD, staged, unstaged
+and non-ignored untracked changes. A subdirectory covers the whole worktree.
+Use a custom key for narrower or non-Git evidence. For admission hooks see
 [runtime integrations](runtime-integrations.md#call-admission-and-release).
 
 ## Context and decision propagation
@@ -407,9 +405,9 @@ when decision memory is enabled, as it is by default.
 
 At every scope, relative file descriptors resolve from the **receiving agent's
 effective workspace**, including workflow, run, and ancestor-node context.
-Absolute paths are used directly. Thus a workflow-level `(:file "AGENTS.md")`
-loads each receiving repository's own file. Use an absolute descriptor for one
-shared brief; in evaluated code, for example,
+Use `(:file "brief.md")` for a repository-specific brief.
+With Agent instruction discovery enabled, let it supply scoped `AGENTS.md`
+rules. For a single shared brief, use an absolute path. In evaluated code use
 `(gptel-runner-context-file (expand-file-name "brief.md" shared-root))`.
 Workflow options are quoted, so use literal absolute descriptors there or a
 named context function that explicitly resolves from the intended shared root.
@@ -457,8 +455,8 @@ be written by the body; history must have a separate destination. Entries are:
  (:iteration 2 :values ((implementation . "...") (review . (:verdict pass)))))
 ```
 
-Collection occurs after a successful body, before stop/until checks. Only keys
-whose producer succeeded in that iteration are captured. Ordinary blackboard
+Collection occurs after a successful body, before stop/until checks. History includes only
+keys actually written by the workflow in that iteration. Ordinary blackboard
 values are **not all cleared** when the body resets: a skipped branch can leave
 an old result. For conditional producers, use the current history entry or
 explicit freshness metadata/state checks; never use the mere existence of an
@@ -512,19 +510,20 @@ calls, including routed question/reply turns, fresh agent retries, and output re
 Duration measures active run time, including call gates but excluding whole-run
 pauses. Keep provider/tool limits separate when an actual spend cap is required.
 
-The optional review helpers provide `gptel-runner-parse-review`,
+The review helpers provide `gptel-runner-parse-review`,
 `gptel-runner-valid-review-p`, and `gptel-runner-review-schema`. A review is a
 plist with symbolic `:verdict` (`pass`, `revise`, `blocked`), `:summary`, and
 `:issues`. Add a semantic validator if pass must imply no unresolved issues;
 the generic validator alone does not enforce that relationship.
 Issue fields are required string `:severity` / `:message`, optional `:file`,
-positive integer or nil `:line`, and `:suggested_fix`. In handoff mode the driver describes the schema in the prompt and asks for a
-JSON string as the handoff message. In response mode the backend can use its
+positive integer or nil `:line`, and `:suggested_fix`.
+In handoff mode the driver describes the schema in the prompt and asks for
+a JSON string as the handoff message. In response mode the backend can use its
 usual structured-output mechanism. The runner enforces parsing and validation.
 `gptel-runner-normalize-review (review)` normalizes verdict/issues;
 `gptel-runner-review-progress-key (run &optional review-key)` hashes that material,
-and `gptel-runner-review-diff-progress-key` combines it with the run workspace
-diff. Both default to the key `review`; pass your actual review key.
+and `gptel-runner-review-diff-progress-key` adds the Git worktree fingerprint.
+Both default to the key `review`. Pass your actual review key.
 
 `:repair-invalid t` or a registered schema allows one automatic format repair.
 It is a fresh call in the same node chat. Its prompt contains the goal,

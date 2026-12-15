@@ -8,13 +8,13 @@ worker APIs. The top-level `gptel-runner` package also loads the jobs module.
 | Call | Contract |
 | --- | --- |
 | `(gptel-runner-register-job id &rest properties)` | Create or update the definition under a stable string ID and return the saved record. Properties are evaluated keyword arguments. Registration alone saves the configuration. |
-| `(gptel-runner-job-schedule job &optional schedule)` | Install the supplied rule on macOS or activate the saved rule when omitted. Accepts an ID or saved record and returns the updated definition. |
+| `(gptel-runner-job-schedule job &optional schedule)` | Install the supplied rule or activate the saved rule when omitted. Accepts an ID or saved record and returns the updated definition. |
 | `(gptel-runner-job-unschedule job)` | Remove the installed trigger and retain the saved rule, definition, and history. Accepts an ID or saved record and returns the updated definition. |
 | `(gptel-runner-job-save job)` | Validate and save a complete job plist. Generates an ID when omitted. Existing callers can continue to use this API. |
 | `(gptel-runner-job-get id)` | Read a saved job by its string ID from the current store. |
 | `(gptel-runner-job-list)` | Return saved jobs sorted by name. Names need not be unique. |
 | `(gptel-runner-job-run job &optional trigger)` | Launch a saved record or ID; return an invocation record. Trigger defaults to `manual`. See the launch reference. |
-| `(gptel-runner-job-delete id)` | Delete the definition and, on macOS, remove its schedule. Retain invocation history. Does not cancel a running worker. |
+| `(gptel-runner-job-delete id)` | Delete the definition and remove its schedule. Retain invocation history. Does not cancel a running worker. |
 
 `gptel-runner-job-directory` selects the store, normally
 `~/.emacs.d/gptel-runner/jobs/`. Bind it around registration and operations by
@@ -35,17 +35,15 @@ worker's session-local run/call IDs are different identities.
 | `:arguments` | Runner start keyword plist from the allowlist below; nil means use workflow/runner defaults. |
 | `:base-directory` | Existing directory, stored canonically. Defaults to the old job's base on update, otherwise the saving Emacs's `default-directory`. |
 | `:emacs` | Absolute executable path; defaults to `gptel-runner-job-emacs-program` (the current Emacs executable). |
-| `:load-path` | List of local library directories. New jobs capture `gptel-runner-job-load-path` plus external editor paths; updates preserve the saved value. Explicit values, including nil, replace capture. |
-| `:preload-features` | List of non-keyword feature symbols. Defaults to `gptel-runner-job-preload-features`, normally `(gptel gptel-agent)`. Updates preserve it; explicit nil disables preloading. |
+| `:load-path` | Automatic [package discovery](worker-bootstrap.md#captured-bootstrap-settings) by default. Use `'auto` to recapture or supply a replacement list. |
+| `:preload-features` | Defaults to `(gptel)` with the standard `auto` setting. Explicit nil skips preloads. |
 | `:environment` | Alist of string names and string values, applied over the worker environment. Names must be valid environment variable names. Supplied `PATH` also rebuilds worker `exec-path`. |
-| `:schedule` | nil, a positive-seconds interval, or calendar rules; see the launch reference. Saving it does not apply it to launchd. |
-| `:enabled` | Defaults to t when absent. The CLI `trigger` checks it; manual `job-run` and CLI `run` do not. Setting it alone does not install/unload a service or cancel work. |
+| `:schedule` | nil, a positive-seconds interval, or calendar rules; see the launch reference. Apply with `gptel-runner-job-schedule`. |
+| `:enabled` | Defaults to t when absent. `trigger` and `scheduled-run` check it. Manual `job-run` and CLI `run` ignore it. Setting it alone does not install/unload a service or cancel work. |
 
-The API supplies `:root`, an incrementing `:revision`, `:format`, `:version`, and
-an opaque `:launchd-id` for service identity. Use diagnostics to find service
-labels; the job's stable ID is scoped to its store, not to the whole Mac.
-Scheduler operations save `:scheduler` with `:state`, `:operation`, `:updated-at`,
-and `:error`. Treat these as service metadata, not user-authored settings.
+Runner supplies `:root`, `:revision` and scheduler metadata. Use
+`gptel-runner-job-schedule-id` for the per-user task identity. Job IDs
+are scoped to their store.
 
 Use absolute init/executable paths. A relative `:init-file` resolves in the
 saving Emacs's current directory, not against `:base-directory`. Explicit
@@ -74,8 +72,7 @@ Only these keys are accepted inside `:arguments`:
 | `:context` | Supported runner context data, such as shared text, file descriptors, or named functions defined by init. See the companion pipeline API for descriptor syntax. |
 | `:completion` | Default completion for agent nodes. Omission inherits the workflow setting. Use the symbol `handoff` for tool-based submission (the default for new workflows) or `response` for ordinary responses. An explicit node setting wins. |
 
-No `:driver`, `:callback`, or `:persist` here. Init selects
-`gptel-runner-default-driver`; workers start with runner persistence enabled
+Omit `:driver`, `:callback` and `:persist`. Workers enable persistence
 for their workflow, node chats, and child transcripts. Use readable
 Lisp data and named functions available after bootstrap. Buffers, processes,
 backend objects, and closures holding editor state are not durable configuration.

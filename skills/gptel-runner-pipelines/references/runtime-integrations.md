@@ -2,8 +2,9 @@
 
 ## Drivers and deterministic execution checks
 
-Select `gptel-runner-gptel-driver-create` for live gptel calls or
-`gptel-runner-fake-driver-create` for network-free control-flow checks. A fake
+Agent workflows load the gptel driver when no driver is configured.
+Elisp-only workflows need none. For offline control-flow checks use
+`gptel-runner-fake-driver-create`. A fake
 driver does not resolve presets or run tools. Queue outcomes before starting:
 
 ```elisp
@@ -65,9 +66,8 @@ acceptance](operations.md#human-gates-and-pausing).
 
 ## gptel-agent presets and nested work
 
-Use the standard gptel driver for gptel-agent presets. Plain gptel presets remain
-usable without gptel-agent. When gptel-agent is loaded, the adapter requires these
-public functions; compatible versions must be loaded in the process doing the work:
+Plain gptel works independently. For delegated agents and discussions
+the standard driver needs these supervision APIs in the process doing the work.
 
 | Public gptel-agent API | Responsibility |
 | --- | --- |
@@ -175,52 +175,34 @@ actual writers even when their worktrees are separate.
 
 ## Tool interactions and headless workers
 
-The gptel driver publishes pending tool approvals through
-`gptel-runner-interaction-hook`. With `gptel-runner-headless` non-nil, it routes
-them there instead of displaying local approval UI; foreground native approvals
-are also registered for runner inspection and controls.
-Each hook function receives `(call interaction)`. The serializable interaction
-contains `:id`, `:kind` (`tool-approval`), `:call-id`, `:generation`,
-`:source-buffer`, `:tools` (name/args), and `:outside-access` when an outside-file
-grant is available. Live callbacks remain private to the
-owning process. Subagent and discussion approvals are routed to the outer call;
-several children can have different pending interaction IDs simultaneously.
-Treat `:source-buffer` as a display label, not the request identity.
+`gptel-runner-interaction-hook` receives `(call interaction)`. Match
+`:id`, `:call-id` and `:generation`. Several children can share the outer
+call. `:source-buffer` is a label. A `tool-approval` carries `:tools` and
+eligible outside grants. With compatible Agent supervision, a headless
+`question` carries an ordered `:questions` batch. Foreground questions
+use the usual Agent form.
 
-Use the public interaction APIs in the owning process:
+Use these APIs in the owning process.
 
 | API | Behavior |
 | --- | --- |
-| `gptel-runner-gptel-pending-interactions (call)` | Return data-only descriptions of currently actionable approvals. |
-| `gptel-runner-gptel-interaction-pending-p (call id)` | Check whether this exact approval remains actionable. |
+| `gptel-runner-gptel-pending-interactions (call)` | List current approvals and question batches. |
+| `gptel-runner-gptel-interaction-pending-p (call id)` | Check whether this interaction remains actionable. |
 | `gptel-runner-gptel-approve-interactions (call ids &optional allow-outside)` | Approve exactly the selected IDs, validating the full set before executing any tools. Newly generated requests are not included. |
 | `gptel-runner-gptel-deny-interactions (call ids)` | Return rejection results for the selected requests and let their agents continue. |
-| `gptel-runner-gptel-answer-interaction (call id approve &optional allow-outside)` | Approve one request when `approve` is non-nil; nil **cancels the outer call** with `tool-rejected` and stops its descendants. |
+| `gptel-runner-gptel-answer-interaction (call id approve &optional allow-outside folder)` | Approve one request or pass nil for `approve` to cancel the outer call and its descendants. |
+| `gptel-runner-gptel-answer-questions (call id answers)` | Supply one nonblank string per question in order, or nil to dismiss that batch. |
 | `gptel-runner-gptel-revoke-outside-access (call)` | Revoke outside-file grants issued through this call's runner controls. |
 
-Replies validate the generation, source buffer, request info identity and source
-FSM's pending tool state, plus agent-supervision liveness when applicable. The
-outer call's state alone cannot identify which child awaits approval. Acceptance
-executes in the source request's context. Closing a child or pausing/cancelling
-the node invalidates its pending approval. Never reuse an ID for a later
-interaction or serialize live call objects for another process. Use the jobs
-command channel to route answers to a background worker.
+For one-time approval, omit both grants. To remember one offered directory
+tree, pass `t nil folder` after the ID, selecting from `:outside-folders`.
+`allow-outside` grants all outside local paths, including writes, to the
+requesting conversation. Policies, ordinary confirmations and reviews still
+apply. Grants expire on directory change or supervision end.
 
-Non-nil `allow-outside` grants all local outside paths to the requesting
-conversation, including subsequent mutations; it is broader than approving
-one tool call. Use it only for an explicitly authorized grant on an approval
-marked `:outside-access`. It does not bypass tool policies, ordinary tool
-confirmations, or file reviews. The grant is not inherited by other children or
-saved across restarts, is invalidated by a directory change, and is revoked when
-the runner stops the owning supervision. Denying an individual request and
-cancelling its node are different operations; choose the intended one.
-
-Headless workers honor the run's effective confirmation policy, including
-during programmatic feedback.
-`AskUserQuestion` forms and separate interactive file-review interfaces still
-need their own headless adapters; routing gptel tool approvals does not make
-those interfaces remotely usable. Inspect the selected preset's actual tools
-and hooks before treating it as suitable for unattended work.
+Use [job commands](../../gptel-runner-jobs/references/invocations-and-commands.md#operation-arguments)
+for a remote worker. Refresh interaction IDs before replying. Separate file
+reviews and synchronous minibuffer tools still need a headless adapter.
 
 ## Pipeline file outputs
 
