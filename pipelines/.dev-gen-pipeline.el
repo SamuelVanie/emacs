@@ -69,6 +69,18 @@ Existing node chats keep their own model settings."
       (error "Inconsistent review: pass requires verified requirements and only suggestions; revise requires findings and fix/replan; blocked uses route none"))
     review))
 
+(defconst myproject/pir-preflight-schema
+  '(:type "object" :required ["status" "report"]
+    :properties (:status (:enum ["pass" "blocked"])
+                 :report (:type "string"))))
+
+(defun myproject/pir-parse-preflight (text)
+  (let* ((result (myproject/pir-json text)) (report (plist-get result :report)))
+    (unless (and (member (plist-get result :status) '("pass" "blocked"))
+                 (stringp report) (not (string-empty-p (string-trim report))))
+      (error "Preflight requires pass or blocked and a nonempty evidence report"))
+    result))
+
 (defconst myproject/pir-dev-schema
   '(:type "object" :required ["report" "adopted" "unrestored_stashes"]
     :properties (:report (:type "string")
@@ -96,6 +108,11 @@ Existing node chats keep their own model settings."
  :schema myproject/pir-dev-schema :parser #'myproject/pir-parse-dev
  :preset (myproject/plan-implement-review-preset
           'plan-implement-review-dev 'gptel-agent 'dev))
+
+(gptel-runner-register-agent
+ 'preflight :workspace-mode 'write
+ :schema myproject/pir-preflight-schema :parser #'myproject/pir-parse-preflight
+ :preset 'plan-implement-review-dev)
 
 (gptel-runner-register-agent
  'review :workspace-mode 'read
@@ -190,7 +207,7 @@ Existing node chats keep their own model settings."
 
 (defun myproject/pir-initialize (run _node)
   "Clear workflow-owned scratch state when starting a fresh body."
-  (dolist (key '(accepted-plan repo-baselines file-baselines targets adopted commits scope-blocker))
+  (dolist (key '(accepted-plan preflight repo-baselines file-baselines targets adopted commits scope-blocker))
     (when (gptel-runner-get run key)
       (gptel-runner-put run key nil))))
 
@@ -205,6 +222,8 @@ Existing node chats keep their own model settings."
          (repos (copy-tree (gptel-runner-get run 'repo-baselines)))
          (files (copy-tree (gptel-runner-get run 'file-baselines)))
          targets)
+    ;; A new planning handoff needs fresh preflight evidence, even on a replan.
+    (gptel-runner-put run 'preflight nil)
     (when (equal (plist-get plan :status) "ready")
       (dolist (path (delete-dups (append (plist-get plan :paths) nil)))
         (let* ((file (myproject/pir-path workspace path))
@@ -294,11 +313,22 @@ Existing node chats keep their own model settings."
   (and (not (equal (gptel-runner-get run 'plan-status) "blocked"))
        (gptel-runner-get run 'accepted-plan)))
 
+(defun myproject/pir-preflight-passed-p (run)
+  (equal (plist-get (gptel-runner-get run 'preflight) :status) "pass"))
+
+(defun myproject/pir-needs-preflight-p (run)
+  (and (myproject/pir-forward-p run)
+       (not (myproject/pir-preflight-passed-p run))))
+
+(defun myproject/pir-implementable-p (run)
+  (and (myproject/pir-forward-p run)
+       (myproject/pir-preflight-passed-p run)))
+
 (defun myproject/pir-reviewable-p (run)
   (not (plist-get (gptel-runner-get run 'observed) :problems)))
 
 (defun myproject/pir-round-result (run _node)
-  (cond ((not (myproject/pir-forward-p run)) 'blocked)
+  (cond ((not (myproject/pir-implementable-p run)) 'blocked)
         ((not (myproject/pir-reviewable-p run)) 'blocked)
         (t (let ((verdict (or (plist-get (gptel-runner-node-result run 'review) :verdict)
                               (error "No valid current-round review"))))
@@ -408,14 +438,24 @@ Existing node chats keep their own model settings."
                   (gptel-runner-decisions run))
           "Follow the applicable AGENTS.md for each affected scope. Draft the smallest actionable change with acceptance criteria, required verification and dependency order. On replan, include still-in-scope work from earlier rounds. Do not edit files.\n"
           "Before handing off any new or replacement plan, call Skill with skill=review-plan (explicitly requested by the user). Review the draft within this planning step: follow the skill's read-only review procedure, launch its Regression, Security, and Standards researcher workers in parallel, and wait for all three reports. Keep review and revision distinct: once the review reports its findings, resume your planner role and revise the plan text and proposed paths to address verified findings. Settle consequential changes to scope, contracts, compatibility, or prior decisions with the user. Recheck the affected review areas if the revisions materially change the plan.\n"
-          "Send only the final plan via RunnerHandoff JSON: status ready only if the review is complete and no required findings remain; otherwise use blocked and explain what remains unresolved. In plan, include the rationale and a brief summary of the review and resulting changes (or blockers). Keep paths as explicit workspace-relative files (no directories or globs), and commit as true unless the user opted out. Never hand off a draft as ready."))
+          "Take verification requirements from the user and the affected project's instructions or documented workflow. List only checks that must happen before the planned edits, why they are prerequisites, and which result would invalidate the plan. List post-edit checks separately. Do not invent prerequisite checks, assume a toolchain, or search machine-local caches by default. You and the read-only reviewers do not execute builds or preflight commands.\n"
+          "Send only the final plan via RunnerHandoff JSON: status ready means reviewed and ready for preflight, not permission to edit. If a settled design depends on a fact that the execution step can check, specify what to verify and when to stop, and hand off as ready. An unchecked prerequisite or historical error is not itself a blocker. Use blocked for an unresolved decision requiring user input, an established obstacle that preflight cannot resolve, or incomplete plan review. In plan, include the rationale and a brief summary of the review and resulting changes (or blockers). Keep paths as explicit workspace-relative files (no directories or globs), and commit as true unless the user opted out. Never hand off an unreviewed draft as ready."))
+
+(defun myproject/preflight-prompt (run node)
+  (concat (myproject/pir-brief run node)
+          (format "Accepted plan: %S\nAffected paths and repository roots (nil means shared/non-Git): %S\nRecorded decisions: %S\n"
+                  (gptel-runner-get run 'accepted-plan) (gptel-runner-get run 'targets)
+                  (gptel-runner-decisions run))
+          "Run only the pre-edit checks required by the accepted plan or applicable project instructions, using the affected project's documented commands and environment. If none apply, return pass and say so without running unrelated diagnostics. You may run commands that write only to normal build-output and tool-managed cache locations. Do not edit source, configuration, or tracked files; do not stage, stash, commit, deploy, or modify external systems. Use only authorized access without exposing secrets. Leave post-edit checks to implementation.\n"
+          "Use current project-tool results. Do not treat missing cache entries, old logs, or historical failures as evidence of a current blocker. If a required check needs a prerequisite, try the project's documented, authorized way to obtain it before stopping. Defer advisory or post-edit checks; do not turn them into preflight gates. Do not silently downgrade required checks or change accepted scope.\n"
+          "Send RunnerHandoff JSON: status pass when all applicable pre-edit requirements are satisfied (or none apply); otherwise return blocked only for a required check that currently fails, a concrete prerequisite that cannot be obtained or checked within the available authorization, or evidence that invalidates an accepted decision. In report, record actual commands and results or the exact obstacle, why it prevents safe progress, and what would unblock it."))
 
 (defun myproject/implementation-prompt (run node)
   (concat (myproject/pir-brief run node)
-          (format "Accepted plan: %S\nValidated paths and their repo roots (nil means shared/non-Git): %S\nStarting Git state: %S\nPrevious review: %S\nRecorded decisions: %S\n"
+          (format "Accepted plan: %S\nValidated paths and their repo roots (nil means shared/non-Git): %S\nStarting Git state: %S\nPre-edit verification: %S\nPrevious review: %S\nRecorded decisions: %S\n"
                   (gptel-runner-get run 'accepted-plan) (gptel-runner-get run 'targets)
-                  (gptel-runner-get run 'repo-baselines) (gptel-runner-get run 'review)
-                  (gptel-runner-decisions run))
+                  (gptel-runner-get run 'repo-baselines) (gptel-runner-get run 'preflight)
+                  (gptel-runner-get run 'review) (gptel-runner-decisions run))
           "Implement only the accepted scope and run the required checks. Use TDD where it fits. Stop for unresolved consequential choices; do not silently expand scope. Do not commit, push, or stage task edits. For one repo work directly. For multiple repos load the managed-discussions skill; open one Discussion per affected repo using its real checkout as directory, no worktree, and an implementation-capable gptel-agent preset. Start independent repos in parallel with no fixed discussion-count cap; sequence actual dependencies. Reuse an existing discussion on revisions when available. Give each child a self-contained assignment with its paths, baseline, accepted contracts, dependencies and mandatory checks. Keep one writer per repo; you own shared non-Git paths. Do not allow children to commit, push, or spawn another layer of repo writers. Require DiscussionReport with changed paths, checks and results, contract changes, and blockers. Use DiscussionControl to coordinate and verify settled work; silence is not success. Verify the combined changes and cross-repo behavior. If delegation is unavailable, work directly where safe; never take over from a started child until it has stopped editing and you have inspected its effects.\n"
           "Preserve unrelated changes; adopt clearly related existing edits only when you can identify them for independent review. Ask if related and unrelated edits cannot be separated confidently. Only if unrelated work obstructs implementation or required checks, you may use a targeted named stash with explicit literal paths. Before stashing, verify you can preserve staged and untracked work and restore safely; otherwise ask. Record the exact stash object ID immediately in the chat and report, and restore without dropping until restoration (including index state) is confirmed. After confirming restoration, remove only the exact stash you created; do not touch pre-existing stash entries. Never use a broad stash, reset, or clean to recover. If restoration conflicts, stop and report the exact stash and affected paths; do not commit.\n"
           "Send RunnerHandoff JSON with report (changes, tests with actual results and limits, integration, and any stash/restoration details) and adopted (workspace-relative paths whose existing edits are explicitly proposed for inclusion; [] if none). Include unrestored_stashes as an array of repo and exact stash references still needing restoration ([] if none). A file containing unrelated hunks is not safe to adopt wholesale."))
@@ -430,10 +470,10 @@ Existing node chats keep their own model settings."
 
 (defun myproject/summarizer-prompt (run node)
   (concat (myproject/pir-brief run node)
-          (format "Body outcome: %S\nCandidate plan: %S\nAccepted plan: %S\nRound status: %S\nScope blocker: %S\nObserved scope/changes: %S\nLatest implementation: %S\nLatest review: %S\nRound outputs: %S\nDecision log: %S\nCompleted commits (including partial delivery): %S\n"
+          (format "Body outcome: %S\nCandidate plan: %S\nAccepted plan: %S\nPre-edit verification: %S\nRound status: %S\nScope blocker: %S\nObserved scope/changes: %S\nLatest implementation: %S\nLatest review: %S\nRound outputs: %S\nDecision log: %S\nCompleted commits (including partial delivery): %S\n"
                   (plist-get (gptel-runner-finalization-outcome run) :body)
                   (gptel-runner-get run 'candidate-plan) (gptel-runner-get run 'accepted-plan)
-                  (gptel-runner-get run 'round-status) (gptel-runner-get run 'scope-blocker)
+                  (gptel-runner-get run 'preflight) (gptel-runner-get run 'round-status) (gptel-runner-get run 'scope-blocker)
                   (gptel-runner-get run 'observed)
                   (gptel-runner-get run 'implementation) (gptel-runner-get run 'review)
                   (gptel-runner-get run 'history) (gptel-runner-decisions run)
@@ -455,7 +495,7 @@ Existing node chats keep their own model settings."
     (gptel-runner-repeat-until
      :id 'review-cycle :max 8 :until #'myproject/pir-passed-p
      :stop-when #'myproject/pir-blocked-p :progress-key #'myproject/pir-progress
-     :collect-keys '(candidate-plan plan-status implementation observed review round-status)
+     :collect-keys '(candidate-plan plan-status preflight implementation observed review round-status)
      :save-history-as 'history
      :body
      (gptel-runner-sequence
@@ -469,7 +509,11 @@ Existing node chats keep their own model settings."
               (gptel-runner-elisp-step :id 'baseline :function #'myproject/pir-accept-plan
                                        :save-as 'plan-status)))
       (gptel-runner-branch
-       :id 'implementation-gate :predicate #'myproject/pir-forward-p
+       :id 'preflight-gate :predicate #'myproject/pir-needs-preflight-p
+       :then (gptel-runner-agent-step :id 'preflight :agent 'preflight
+                                    :prompt #'myproject/preflight-prompt :save-as 'preflight))
+      (gptel-runner-branch
+       :id 'implementation-gate :predicate #'myproject/pir-implementable-p
        :then (gptel-runner-sequence
               :id 'implementation-and-review
               (gptel-runner-agent-step :id 'implement :agent 'dev
@@ -491,6 +535,6 @@ Existing node chats keep their own model settings."
     (gptel-runner-elisp-step :id 'publish :function #'myproject/pir-publish
                              :save-as 'report-artifact))))
 
-;; (gptel-runner-start 'plan-implement-review :goal "Re-evaluate the blocked plan using the resolved artifacts. If a dependency is missing, try online Maven resolution before treating old `.lastUpdated` markers as a current failure.Describe the task"
-;;                     :workspace "~/projects/back/" :allow-writes t :persist t)
+;; (gptel-runner-start 'plan-implement-review :goal "Describe the task"
+;;                     :workspace "/path/to/project/" :allow-writes t :persist t)
 ;; Optional hard commit opt-out: :inputs '((commit . :false))

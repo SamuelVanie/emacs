@@ -90,7 +90,7 @@
 (require 'gptel-gh)
 
 (defvar my/gptel-copilot-responses-model-ids
-  '(gpt-6.1-terra gpt-6-luna gpt-6.2-sol)
+  '(gpt-6.1-terra gpt-6-luna gpt-6.2-sol mai-code-2 mai-code-2-flash)
   "Additional Responses API models not yet in gptel's Copilot catalog.
 Keep explicit entries here for newer models; other unknown models use
 Chat Completions.  Known models use gptel's per-model capabilities.")
