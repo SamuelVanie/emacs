@@ -38,10 +38,11 @@ For a shell-capable agent, the shorter names-only query is:
 emacsclient --eval '(and (boundp (quote gptel--known-presets)) (mapcar (function car) gptel--known-presets))'
 ```
 
-`gptel--known-presets` is a private alist: use it only for guarded, read-only
-discovery. Do not mutate it or add a private
-API dependency to generated workflow code. Use the public `gptel-get-preset` to
-read a selected preset and `gptel-make-preset` to define one when needed.
+`gptel--known-presets` is a private alist for guarded, read-only discovery.
+It can include Agent presets published by a different project. Use
+`gptel-get-preset` in the receiving node's directory to confirm each candidate
+and its parents. Keep the private registry out of generated workflow code.
+Define native presets with `gptel-make-preset`.
 
 An unavailable server, an unloaded gptel, and an empty registry are different
 outcomes. If runtime access is unavailable, inspect definition files and report
@@ -52,7 +53,8 @@ preset files.
 
 ## 2. Inspect candidates, including inheritance
 
-Use a discovered symbol in place of this example name:
+Use a discovered symbol in place of this example name. Run the query in a
+buffer with the target project's `default-directory` and Agent settings.
 
 ```elisp
 (let* ((name 'mayuri-reviewer)
@@ -69,8 +71,9 @@ the registration and signals an error if missing. Categories can expand to more
 than one tool; inspect their actual capabilities. Do not assume a read-mode runner
 agent has a read-only toolset.
 
-`gptel-get-preset` returns the stored specification, not a flattened effective
-configuration. Follow each `:parents` reference, in order, and inspect the child's
+`gptel-get-preset` resolves Agent's project-specific presets in the current
+buffer and can return nil for an unavailable name. It leaves inheritance
+unexpanded. Follow each `:parents` reference in order and inspect the child's
 overrides. Distinguish an omitted field from explicit nil using `plist-member`:
 omitted model, backend, or tools can fall through to parent/current defaults.
 Inspect `:append`/`:prepend` composition and dependencies before treating a tools
@@ -92,9 +95,10 @@ Match the preset against the node's job:
 - Instructions permit the intended role and preserve the shared goal/decisions.
 - Read, edit, execution, and external-access tools fit the assignment.
 - Required tool registrations and optional packages are available.
-- The model/backend supports tool calls for handoff completion. The driver
-  supplies `RunnerHandoff` and, when applicable, `RunnerAskPrevious` at request
-  time. Leave those workflow tools out of the preset's static tool registrations.
+- The model/backend supports tool calls for handoff completion. Runner adds
+  `RunnerHandoff` and, when applicable, `RunnerAskPrevious` at request time
+  even if the preset disables ordinary tools. Leave workflow tools out of
+  static tool registrations.
 - For a text-only provider or a preset requiring ordinary final text, opt in to
   `:completion 'response` on that step and supply downstream context explicitly.
 - Model/backend and dynamic setup dependencies are identified.
@@ -125,12 +129,15 @@ does not relocate its parent's permitted roots. A child policy can narrow the
 permissions further. Runner admits its own `RunnerHandoff`. Allow
 `RunnerAskPrevious` if the node needs to ask follow-up questions.
 
-Policies apply even with `:allow-unconfirmed-tools t` or an outside-access grant.
+Policies apply with `:allow-unconfirmed-tools t`, `:auto-approve-tools t` and
+outside-access grants. Compare their [approval scopes](runtime-integrations.md#tool-interactions-and-headless-workers).
 A path-constrained policy can authorize a built-in outside read, but does not
 preapprove outside mutations. Live requests retain their policy definitions
 through retries and child work. Saved chats retain policy names and roots, so
 load the named definitions again before restoring them; do not assume editing a
-policy changes requests already in flight.
+policy changes requests already in flight. A restored chat keeps its saved
+selection even if its preset has since gained a policy. Start a fresh run to
+pick up a new policy selection.
 
 ### Presets using gptel-agent features
 
@@ -146,8 +153,9 @@ Inspect the parent's allowed subagents and the actual child definitions too;
 a registered `Agent` tool does not imply every discovered worker is enabled.
 An omitted `:agents` allows all eligible subagents; explicit `:agents nil` allows
 none. Per-chat selections and inherited restrictions can narrow this further.
-The main `gptel-agent`, `gptel-plan`, and `ask` presets cannot be used as
-subagents, and self-delegation is disallowed.
+Only worker definitions are eligible for delegation. Main presets, including
+the bundled `gptel-agent`, `gptel-plan` and `ask`, are excluded, as is
+self-delegation.
 Confirm child tools, model settings, task limits, and any directory overrides
 fit the node's purpose. The outer runner's workspace mode and budgets do not
 independently constrain each nested worker. Use a compatible gptel-agent that
@@ -159,12 +167,17 @@ for API compatibility, completion/report semantics, and headless limits.
 
 ## 3. Find definitions that are not loaded
 
-On this machine, useful starting points are `~/.emacs.d/presets/`,
-`~/.emacs.d/config/gptel-custom-functions.el`, and the gptel sections of
-`~/.emacs.d/init.el`. Search for `gptel-make-preset`, preset names, and explicit
-load forms. File names need not equal preset symbols, and a file on disk can be
-intentionally absent from the startup configuration. Treat these paths as hints,
-not a fixed inventory.
+On this machine, check these sources against the intended Emacs session.
+
+- `~/.emacs.d/init.el` adds `~/.emacs.d/agents/` to Agent discovery and calls
+  `gptel-agent-update`. The local `mayuri-reviewer.md` declares
+  `user-invocable: true`, so it can provide a main review preset.
+- `~/.emacs.d/config/gptel-custom-functions.el` loads
+  `~/.emacs.d/presets/task_summarizer.el`, which defines `mayuri-task-summarizer`.
+- `~/.emacs.d/pipelines/pipeline.el` loads `.dev-gen-pipeline.el`. Its role
+  presets inherit the selected parents and override the backend and model
+  from `myproject/plan-implement-review-models`. Reload the definition after
+  changing that option. Existing node chats retain their settings.
 
 For gptel-agent, inspect the configured `gptel-agent-dirs`, its Markdown/Org
 definitions, and calls to `gptel-agent-register` in the intended setup. Elisp
@@ -172,10 +185,13 @@ registrations take precedence over same-named files. The public
 `gptel-agent-read-file` reads one file and returns `(NAME . PLIST)`; optional
 template bindings resolve prompt placeholders, and its metadata-only argument
 omits the prompt.
-An agent file, an enabled subagent, and a gptel preset are different things.
-`gptel-agent-update` registers the main
-`gptel-agent`, `gptel-plan`, and `ask` presets, not every discovered agent file.
-Do not assume a `researcher` file makes `:preset 'researcher` work.
+
+`gptel-agent-update` publishes definitions marked `user-invocable: true` in
+Markdown, `:user-invocable: true` in Org or `:user-invocable t` in Lisp as
+main presets. It preserves existing user-defined gptel presets of the same
+name. A false or omitted flag defines a worker, even when overriding a bundled
+main definition. A worker such as `researcher` needs a separate main preset
+if it should also run directly as a pipeline node.
 
 For a new nested worker defined in Lisp, use `gptel-agent-register` with a
 nonempty `:description` and its inspected settings, then

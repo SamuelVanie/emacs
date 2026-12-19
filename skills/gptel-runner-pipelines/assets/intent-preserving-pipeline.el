@@ -32,7 +32,10 @@
 ;;                         "Acceptance: list observable success checks.\n"
 ;;                         "Constraints and non-goals: state the agreed scope.\n"
 ;;                         "Accepted choices: include choices and reasons.")
-;;        :allow-writes t :allow-unconfirmed-tools t))
+;;        :allow-writes t))
+;; :allow-writes admits the implementation step. Normal tool confirmations
+;; still apply. Use :allow-unconfirmed-tools or the broader :auto-approve-tools
+;; only when the user explicitly authorizes that level of access.
 ;; Replace the example brief with task-specific content before a live run.
 ;; For durable runs add :persist t and reload these definitions before restore.
 ;; The runner's checkpoint owns the chats, including child discussions and agents.
@@ -170,6 +173,11 @@
   ;; One plan plus three implement/review pairs uses seven calls. The other
   ;; seven can cover clarification turns or repairs. Tool requests also count
   ;; toward the separate request budget.
+  ;; If a limit interrupts this workflow, extend the failed run with ? b in
+  ;; the dashboard. For a report only on success, append a step to this
+  ;; sequence. A root gptel-runner-finalize wrapper also reports failures,
+  ;; deferring its :finally step on run or repeat budget exhaustion by default.
+  ;; Set :on-budget-exhausted 'finalize on that wrapper for partial reports.
   (gptel-runner-sequence
    :id 'grp-root :context #'grp/shared-context
    (gptel-runner-agent-step

@@ -1,5 +1,13 @@
 # API details that affect pipeline correctness
 
+[Constructors](#definitions-and-constructors) · [Outcomes](#node-traversal-and-outcomes)
+· [Elisp](#elisp-steps) · [Recovery](#failure-recovery-and-cleanup)
+· [Finalization](#bounded-run-finalization) · [Artifacts](#managed-outputs-in-every-launch-mode)
+· [Inputs](#starting-inputs-and-workspace-defaults) · [Signatures](#function-signatures)
+· [Workspaces](#per-node-workspaces-and-concurrent-writers)
+· [Context](#context-and-decision-propagation) · [Loops](#loops-joins-and-result-freshness)
+· [Validation](#validation-repairs-and-gates) · [Git delivery](#reviewed-git-delivery)
+
 Use the Emacs and gptel requirements declared by the current package. Live
 requests also need configured presets; the adapter checks required gptel entry
 points before dispatch and reports compatibility failures.
@@ -45,7 +53,7 @@ forms before loading.
 | `gptel-runner-branch` | `:predicate` (alias `:if`) function of run, `:then` node, optional `:else` node, inherited `:context` |
 | `gptel-runner-repeat-until` | Positive `:max`, `:body` node, optional `:until`, `:stop-when`, `:progress-key` functions of run; inherited `:context`; paired `:collect-keys` and `:save-history-as` |
 | `gptel-runner-try` | `:body`, at least one of `:catch`/`:finally`; optional `:error-as`, `:catch-states`, `:save-as` |
-| `gptel-runner-finalize` | Root-only `:body`/`:finally`, positive finite `:max-duration`, separate call/request allowance, optional `:on-cancel` |
+| `gptel-runner-finalize` | Root-only `:body`/`:finally`, positive finite `:max-duration`, separate call/request allowance, defaults `:on-budget-exhausted 'defer` and `:on-cancel 'skip` |
 
 Use Elisp steps for local operations and transformations with outputs. A planned
 human gate is an agent step with `:pause-after t`; there is no standalone gate node.
@@ -182,15 +190,29 @@ Use `gptel-runner-finalize` only at the workflow root:
 ```elisp
 (gptel-runner-finalize
  :id 'run :body workflow-node :finally publish-node
- :max-duration 30 :max-calls 1 :max-requests 2
- :on-cancel 'skip)               ; 'finalize explicitly opts in
+ :max-duration 30 :max-calls 1 :max-requests 2)
 ```
 
-Runs after success, failure, blocked/stalled outcomes, or budget exhaustion,
-sharing the run's partial results. The finalizer needs its own positive finite
-`:max-duration`; `:max-calls` and `:max-requests` default to 1 and accept 0.
-Cancellation skips it by default; cancellation during finalization always stops it.
-`try :finally` behavior is unchanged.
+Put the reporting policy on this wrapper. Passing it to `gptel-runner-start`
+or putting it in the workflow options has no effect.
+
+| Body outcome | Default action | Optional override |
+| --- | --- | --- |
+| Success, ordinary failure, blocked or stalled | Run `:finally` with the available results | Put success-only steps in the body sequence |
+| Exhausted requests, calls, duration or repeat limit | `defer` immediately fails the run and skips `:finally` | `:on-budget-exhausted 'finalize` publishes partial results on each exhaustion |
+| Cancelled | `skip` ends the run without reporting | `:on-cancel 'finalize` |
+
+A provider failure consuming the last call or request also defers reporting.
+A successful last attempt still succeeds. The deferred result is
+`(:state skipped :value budget-exhausted)` with phase `complete`. No
+reporting allowance is spent and the terminal callback can run immediately.
+[Extend the failed run](operations.md#budget-and-repeat-extension) to resume
+the body. A new body outcome gets a fresh finalization decision.
+
+The finalizer shares the run's partial results and needs its own positive
+finite `:max-duration`. Its `:max-calls` and `:max-requests` default to 1
+and accept 0. Cancellation during finalization always stops it. A nested
+`gptel-runner-try` has independent catch and cleanup rules.
 
 The run retains the body's outcome even if publication fails. Inspect
 `(gptel-runner-finalization-outcome run)`: `:body` and `:result` contain
@@ -273,7 +295,7 @@ For example, after registering `my-worker` with a compatible preset:
             (gptel-runner-node-workspace run node) subject)))
 
 (gptel-runner-defworkflow input-example
-    (:max-calls 3 :max-requests 6 :max-duration 300 :allow-unconfirmed-tools t)
+    (:max-calls 3 :max-requests 6 :max-duration 300)
   (gptel-runner-agent-step
    :id 'inspect :agent 'my-worker :prompt #'example/input-prompt
    :save-as 'report))
@@ -304,10 +326,10 @@ default `:workspace`; pass computed directories at start instead.
 Budgets, concurrency, `:persist`, and `:decision-memory` also allow explicit start
 overrides of workflow defaults. Package fallbacks are unlimited calls/requests/
 duration, concurrency 1, decision memory t, and persistence nil. Workflow and run
-`:context` are additive. `:allow-unconfirmed-tools` uses the explicit start
-value first, then the workflow default, then nil. For example, starting the
-workflow above with `:allow-unconfirmed-tools nil` restores its usual tool
-confirmation policy for that run. Supply goal, inputs, driver, callback, and
+`:context` are additive. The two [tool approval options](operations.md#tool-approvals)
+use the explicit start value first, then the workflow default, then nil.
+Set both `:allow-unconfirmed-tools nil` and `:auto-approve-tools nil` to
+override any workflow opt-ins. Supply goal, inputs, driver, callback, and
 `:allow-writes` as start arguments. Select a driver explicitly or configure
 `gptel-runner-default-driver`.
 
@@ -436,6 +458,21 @@ Avoid copying the full decision log into prompts as well as enabling injection.
 
 ## Loops, joins, and result freshness
 
+`gptel-runner-repeat-until` checks `:until` on fresh entry. It finishes an
+interrupted body before testing again. After each successful body, it counts
+the iteration and collects history, then checks these conditions in order.
+
+1. A true `:stop-when` yields `blocked`.
+2. A true `:until` yields `succeeded`, including on the last allowed round.
+3. Matching non-nil progress keys on consecutive rounds yield `stalled`.
+4. If another iteration is needed at `:max`, the repeat fails with
+   `(:type iteration-budget :max N :node-id ID)`. Older saves can lack the ID.
+
+An enclosing sequence advances only on success. A body error propagates
+immediately. A successful `:catch` or tolerant parallel join can deliberately
+recover a failure. A repeat with no `:until` will never succeed just by
+reaching its bound.
+
 A branch retains its selected arm across pause/resume and checkpoint retries,
 even if the arm changes values read by its predicate. A fresh execution of that
 branch evaluates the predicate again. Do not expect a retry inside the chosen
@@ -482,11 +519,11 @@ Request retry policy and agent-step retry are separate:
                 :max-retries 2 :base-delay 1.0 :max-delay 30.0 :jitter 0.2))
 ```
 
-These are the policy defaults. Retryable HTTP statuses default to
-408/425/429/500/502/503/504/529; transient failures with no HTTP status or driver
-metadata `:retryable t` can also retry, unless `:permanent` is non-nil.
-Retries use capped exponential delay / retry-after with jitter, reuse the logical
-call, and consume another request attempt. Step `:retries N` defaults to zero and
+These are the policy defaults. HTTP 408, 425, 429 and all 5xx statuses
+are retryable. Missing status or driver metadata `:retryable t` can also
+allow a retry unless `:permanent` is non-nil. A valid HTTP `Retry-After` sets
+a minimum delay even above the local cap. Each retry reuses the logical
+call and consumes another request attempt. Step `:retries N` defaults to zero and
 starts fresh calls after execution failures; it does not turn a parsed `revise`
 into an iteration or keep retrying an invalid parsed result. Use a repeat for
 revision and the format repair path for invalid output. Retries can repeat tool
@@ -532,17 +569,44 @@ context and decisions from earlier turns remain in the conversation.
 Keep it a format-only operation. Make parser errors explain the required
 shape; do not let repair revise substantive choices. Where a repair needs task
 judgment or full context, build an explicit contextual repair stage instead.
-An empty final output can also trigger a repair carrying the original resolved
-prompt. The empty-output and invalid-format paths share one repair allowance
-per node execution. In handoff mode nonblank prose without a handoff is a
-discussion turn and parks the call. Streaming follows gptel/preset settings.
-A tool stop missing its required tool payload is a transient protocol failure.
+A missing final answer can trigger one synthesis using the prior conversation
+and tool results with tools disabled. The empty-output and invalid-format paths
+share one repair allowance per node execution. An ordinary repair uses a new
+call and request. A review correction uses a request within the review turn.
+In handoff mode a synthesized answer still needs human acceptance. Nonblank
+prose without a handoff parks the call for discussion. A tool stop missing
+its required payload is a retryable protocol error. See
+[interrupted requests](operations.md#retry-and-changed-goals).
 
 `:pause-after t` holds a proposed handoff or final response before parsing,
 saving, and advancing. Accept or replace it with
 `gptel-runner-complete-call-from-buffer`. Current runner session snapshots
 preserve the waiting call's chat and proposed answer. Open the run and accept
 the answer to release the gate, or resume the run to restart unfinished turns.
+
+## Reviewed Git delivery
+
+For the local `plan-implement-review` workflow, inspect
+`~/.emacs.d/pipelines/.dev-gen-pipeline.el` and its sibling
+`dev-gen-pipeline-test.el` before editing the contract. These conventions
+belong to that workflow. Other Runner workflows can use the generic review schema.
+
+- Read the current `round-result`. Delivery requires a verified pass and an
+  unchanged reviewed candidate. The reviewer supplies `commit_messages` in
+  its JSON handoff, one entry per listed repository ID on pass. Each entry
+  has `repo`, a specific one-line `subject` and a string `body` that may be
+  empty. Return `[]` on revise, blocked, or when there are no commit targets.
+- Use the exact workspace-relative IDs in the prompt (`.` for the workspace
+  root). Describe each repository's actual changes and rationale. Keep run
+  IDs out of subjects. Only trusted, selected paths determine the commit.
+- The Elisp `commit` step checks all messages before the first commit,
+  builds a temporary index per repository and checks the candidate again.
+  Leave unrelated staged edits intact. Respect the run input
+  `:inputs '((commit . :false))` or the plan's false commit flag.
+- The report reads the recorded Git subjects and hashes, including changes
+  made by hooks. Inspect `(gptel-runner-get run 'commits)` and the repositories
+  before retrying a partial delivery. If a message was missing and no commit
+  ran, retry from `review` to regenerate the reviewed messages.
 
 ## Run control and durable context
 

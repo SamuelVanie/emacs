@@ -2,9 +2,11 @@
 
 ## Messages between node chats
 
-In the standard gptel driver, handoff completion is the default. Use a
-tool-capable model. The driver supplies the applicable workflow tools on each
-request. Send one workflow tool call by itself with a nonblank string.
+In the standard gptel driver, handoff completion is the default for new
+workflows. Use a tool-capable model. Runner supplies its routing tools to
+the node's own request. Send one workflow tool call by itself with a nonblank
+string. Child discussions and workers report to their owner using
+[Agent supervision](runtime-integrations.md#gptel-agent-presets-and-nested-work).
 
 1. The researcher calls `RunnerHandoff(message)` with its findings. After the
    node's parser, validator, and any approval gate accept the result, the planner
@@ -12,7 +14,8 @@ request. Send one workflow tool call by itself with a nonblank string.
 2. If evidence is missing, the planner calls `RunnerAskPrevious(question)`.
    The researcher receives the question in its existing chat and can use its
    regular tools. Its `RunnerHandoff(message)` returns a reply to the planner.
-   The original research result and its saved value remain available.
+   This reply bypasses the researcher's result schema, parser and approval
+   gate. The original research result and its saved value remain available.
 3. The planner resumes in its chat. It can ask again or call `RunnerHandoff`
    to submit its plan. The last agent uses the same tool to submit its result.
    Subsequent Elisp nodes can consume or publish the parsed output.
@@ -26,11 +29,25 @@ repeat, or a finding from an earlier iteration, through an explicit saved value
 or artifact. A follow-up can travel farther upstream when the responding agent
 itself asks its previous partner. Each turn uses normal call and request budgets.
 
+Check `(gptel-runner-previous-agent run node)` for the preceding successful
+handoff partner. A nil result means there is no route for this turn. If an
+argument policy applies, allow `RunnerAskPrevious` explicitly. Runner trusts
+only its own request's `RunnerHandoff` for submission.
+
 `:save-as` stores the parsed value for code. The text that another chat receives
 is the accepted handoff string. For a machine-routed JSON review, ask for JSON
 inside `RunnerHandoff`'s `message` and validate it. Avoid duplicating an incoming
 handoff in the receiving prompt unless the task needs a different representation.
-Plain prose leaves the node open for another turn or manual acceptance.
+Set `:completion 'response` on a node to use normal final text or the provider's
+structured output mechanism. Supply its inputs and outputs explicitly.
+
+In handoff mode plain prose waits for feedback. Use dashboard `? f` to send
+another turn or `? a` to accept the proposed answer. Set `:pause-after t`
+when even an explicit submission needs human approval. A missing final answer
+triggers one tool-free synthesis using the prior conversation and tool results.
+In handoff mode a synthesized reply still requires acceptance. An interrupted
+stream follows [request recovery](runtime-integrations.md#interrupted-provider-requests)
+before any incomplete tool proposal or partial answer can reach the next step.
 
 ## Shared brief
 
@@ -159,7 +176,9 @@ precedence over earlier task decisions; retained decisions do not veto it.
 
 After retry, resume, changed goal, or workspace edits, validate required inputs
 against the current brief/artifacts. A saved result can be present but stale.
-If conditional branches skip a producer, use current-round history or explicit
-freshness checks. A final result should report goal coverage, decision compliance,
+If conditional branches skip a producer, check `gptel-runner-node-outcome`
+or use `gptel-runner-node-result` with a distinct missing-value sentinel.
+A `:save-as` key can still hold an older iteration's value. A final result
+should report goal coverage, decision compliance,
 verified artifacts, and remaining limits; it should not simply repeat the last
 agent's optimism.

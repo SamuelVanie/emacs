@@ -36,6 +36,8 @@ Only implement a custom driver when the supplied drivers do not fit:
 | `gptel-runner-driver-pause (driver call)` | Optional; defaults to driver cancellation of external work while the core keeps the call nonterminal. |
 | `gptel-runner-driver-await-feedback (driver call)` | Optional; prepare a completed provider transcript for human feedback; default is no-op. |
 | `gptel-runner-driver-counts-requests-p (driver)` | Optional; return non-nil to account for each provider send in the driver instead of the core charging once per driver-start. |
+| `gptel-runner-driver-manages-context-file-p (driver file)` | Return non-nil when the driver supplies a context file separately. With Agent instruction support, the gptel driver leaves `AGENTS.md` delivery to Agent. |
+| `gptel-runner-driver-update-tool-approvals (driver run)` | Apply an automatic approval change to live requests. The default does nothing. |
 
 A driver opting into request accounting must check and charge the request budget
 before every provider send, including tool continuations and retries, report
@@ -64,6 +66,33 @@ legacy plain-text transcript as a node chat. For normal workflows,
 including one restored from a current session. See [feedback and explicit
 acceptance](operations.md#human-gates-and-pausing).
 
+## Interrupted provider requests
+
+The standard driver checks completion before executing proposed tools or
+publishing an answer. A Chat Completions stream needs a finish reason and
+`[DONE]`. The Responses API must report `completed`. A truncated stream,
+incomplete tool arguments or a tool finish reason with no calls can trigger
+a retry. Runner discards incomplete proposals and resends the affected request
+with previous tool results intact. Token limits, filtering and permanent
+provider errors stop the call even on HTTP 200.
+
+- Interruptions and HTTP 408, 425, 429 and 5xx responses get up to two
+  retries by default. Local backoff starts at one second with 20% jitter
+  and a 30-second cap. A valid `Retry-After` can require a longer wait.
+  Each send consumes a request. A successful tool round starts a fresh retry
+  allowance within the same call.
+- `gptel-runner-network-inactivity-timeout` defaults to 180 seconds without
+  incoming data, including time to first headers. Tool execution, approvals
+  and retry delays are excluded. `gptel-runner-stream-whitespace-limit` stops
+  streamed Responses API tool arguments after 4,096 consecutive JSON whitespace
+  characters outside strings. Either check accepts nil to disable it.
+- Let transport retries settle before restarting a node. A step retry starts
+  a new call and can repeat earlier side effects. Inspect the chat and
+  workspace first. If a body budget runs out, a `gptel-runner-finalize`
+  wrapper defers its report by default. [Extend the failed run](operations.md#budget-and-repeat-extension)
+  to continue. Set `:on-budget-exhausted 'finalize` on the wrapper to publish
+  a partial report immediately from its separate allowance.
+
 ## gptel-agent presets and nested work
 
 Plain gptel works independently. For delegated agents and discussions
@@ -76,13 +105,9 @@ the standard driver needs these supervision APIs in the process doing the work.
 | `gptel-agent-supervision-retry` | Rearm the failed root request's gate before the host resumes that FSM. |
 | `gptel-agent-supervision-stop` | Release supervision and cancel descendants; the host owns root transport cancellation. |
 
-With `:allow-unconfirmed-tools t`, the runner uses the optional
-`gptel-agent-supervision-allow-outside-reads` API. During the run, `Read`,
-`Glob`, `Grep`, and `PathInfo` can inspect local paths outside the working
-directory of a node, delegated worker, or discussion without an outside-path
-prompt, subject to the preset's tool policy. Outside writes, edits, and other
-file mutations still require approval unless outside access was explicitly
-granted to the requesting conversation; see [tool interactions](#tool-interactions-and-headless-workers).
+Check optional APIs for [tool approvals and headless questions](#tool-interactions-and-headless-workers)
+when using those features. Runner checks supervised tools after prompt
+transforms, before sending a request.
 
 For a loaded integration, this read-only query checks actual API availability
 and the source of the loaded implementation, without sending model requests:
@@ -91,11 +116,14 @@ and the source of the loaded implementation, without sending model requests:
 (list :agent-loaded (featurep 'gptel-agent-tools)
       :agent-runtime (symbol-file 'gptel-agent-supervise 'defun)
       :runner-runtime (symbol-file 'gptel-runner-gptel-driver-create 'defun)
-      :supervised-outside-reads (fboundp 'gptel-agent-supervision-allow-outside-reads)
       :agent-api
       (mapcar (lambda (name) (cons name (fboundp name)))
               '(gptel-agent-supervise gptel-agent-supervision-request-live-p
-                gptel-agent-supervision-retry gptel-agent-supervision-stop)))
+                gptel-agent-supervision-retry gptel-agent-supervision-stop
+                gptel-agent-supervision-allow-outside-reads
+                gptel-agent-supervision-set-auto-approve-tools
+                gptel-agent-supervision-question-live-p
+                gptel-agent-supervision-answer-questions)))
 ```
 
 An unloaded package is not proof of an incompatible version. Load the selected
@@ -113,13 +141,16 @@ commands for pipeline work. See [save and restore](operations.md#save-and-restor
 
 The runner manages handles automatically for calls and feedback requests. It
 owns root scheduling and retries; gptel-agent owns descendant lifecycle and
-event-driven settlement. Ordinary workflows should not call these four APIs
+event-driven settlement. Ordinary workflows should not call these APIs
 themselves. Only a custom host/driver needs their docstring-level contracts.
 
 Completion and information flow:
 
 - `Agent` workers, including `background: true` workers, finish and deliver their
   outcomes before the owning request completes.
+- On a root transport retry, Agent retains completed worker reports awaiting
+  delivery and cancels still-running workers. The parent receives cancellation
+  notices. Retrying the send does not relaunch those workers.
 - Active discussion turns, nested discussions, and queued discussion follow-ups
   hold a runner-owned request open. Idle discussions do not. A silent completion
   releases the held parent answer.
@@ -138,16 +169,21 @@ driver charges each outer provider send, including tool rounds, retries, feedbac
 and synthesis after child results, to `:max-requests`. Independently managed child
 requests are outside that counter, so it is not a total provider spend cap. Set
 child `:task-timeout` and `:max-request-rounds` as needed; an omitted value uses
-the corresponding gptel-agent fallback, which may be unlimited. Register the
-outer node as a writer when its children can write; runner locks cover its
-declared workspace, not every directory a
-child might choose. Prefer explicit pipeline nodes when separate scheduling,
+the corresponding gptel-agent fallback, which may be unlimited.
+Delegated Agent runs have their own `gptel-agent-max-request-retries`
+allowance (two by default, shared across the worker's rounds) and
+`gptel-agent-network-timeout` (120 seconds by default).
+
+Register the outer node as a writer when its children can write. Runner locks
+cover its declared workspace. A child can choose a different directory.
+Prefer explicit pipeline nodes when separate scheduling,
 workspace locking, results, or budgets are required for each participant.
 
 The checkout's `make integration-test INTEGRATION_LOAD_PATH="..."` exercises the
-plain gptel adapter and agent delegation separately, using real state machines
-with mocked transport, including a background process. Supply load paths for
-gptel, gptel-agent and their dependencies. These checks complement fake-driver
+gptel adapter and skips delegation when Agent is unavailable. Use
+`make agent-test INTEGRATION_LOAD_PATH="..."` to require both suites.
+Supply load paths for gptel, gptel-agent and their dependencies. These checks
+use real state machines with mocked transport and complement fake-driver
 workflow tests; neither proves live-provider or arbitrary custom-tool behavior.
 
 ## Call admission and release
@@ -175,6 +211,25 @@ actual writers even when their worktrees are separate.
 
 ## Tool interactions and headless workers
 
+Both options below default to nil. At launch, an explicit nil overrides
+the corresponding workflow default. Check **both** flags before promising
+manual review. Writer nodes still need `:allow-writes t`. Workspace mode
+controls scheduling and does not restrict which tools a preset can expose.
+
+| Setting | Effect in the standard driver |
+| --- | --- |
+| Neither option | Writer calls enable ordinary confirmations. Other calls use their configured confirmation settings. |
+| `:allow-unconfirmed-tools t` | Disable ordinary confirmations for node calls. With `gptel-agent-supervision-allow-outside-reads`, supervised workers and discussions also share the node's exemption from outside-path prompts for local `Read`, `Glob`, `Grep` and `PathInfo`. Outside mutations still need approval or an applicable grant. |
+| `:auto-approve-tools t` | Approve pending and future tool requests across this run, including parallel nodes, workers, discussions, shell commands and outside edits. With `gptel-agent-supervision-set-auto-approve-tools`, new edits skip file review. Existing review queues keep their decisions and staging behavior. |
+
+Use broad automatic approval only when authorized. Neither flag overrides
+tool policies, answers questions or bypasses `:pause-after`. Toggle automatic
+approval on a running workflow with dashboard `? u` or
+`(gptel-runner-set-auto-approve-tools run t)`. Passing nil turns it off for
+future requests and leaves the other flag unchanged. Automatic approval survives
+pause and checkpoint restore, then clears on a terminal outcome, including a
+failed run awaiting extension. It creates no permanent outside-file grant.
+
 `gptel-runner-interaction-hook` receives `(call interaction)`. Match
 `:id`, `:call-id` and `:generation`. Several children can share the outer
 call. `:source-buffer` is a label. A `tool-approval` carries `:tools` and
@@ -198,11 +253,14 @@ For one-time approval, omit both grants. To remember one offered directory
 tree, pass `t nil folder` after the ID, selecting from `:outside-folders`.
 `allow-outside` grants all outside local paths, including writes, to the
 requesting conversation. Policies, ordinary confirmations and reviews still
-apply. Grants expire on directory change or supervision end.
+apply. Grants belong to that conversation and expire on directory change
+or supervision end. Pausing, cancelling or replacing a request invalidates
+its pending approvals. Never persist callbacks or replay an old interaction ID.
 
 Use [job commands](../../gptel-runner-jobs/references/invocations-and-commands.md#operation-arguments)
-for a remote worker. Refresh interaction IDs before replying. Separate file
-reviews and synchronous minibuffer tools still need a headless adapter.
+for a remote worker. Refresh interaction IDs before replying. Headless
+`AskUserQuestion` requires both Agent question APIs shown above. File reviews
+that still open and synchronous minibuffer tools need a headless adapter.
 
 ## Pipeline file outputs
 

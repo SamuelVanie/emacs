@@ -1,7 +1,8 @@
 # Running and managing pipelines
 
 Contents: [load/preflight](#load-and-preflight), [start](#start-and-retain-the-run),
-[inspect](#inspect-and-determine-success), [choose an operation](#choose-the-operation),
+[inspect](#inspect-and-determine-success), [approvals](#tool-approvals),
+[choose an operation](#choose-the-operation),
 [gates](#human-gates-and-pausing), [recovery](#retry-and-changed-goals),
 [budgets](#budget-and-repeat-extension), [persistence](#save-and-restore),
 [cleanup](#cancellation-and-cleanup).
@@ -34,11 +35,9 @@ Contents: [load/preflight](#load-and-preflight), [start](#start-and-retain-the-r
 5. Confirm finite call/request/active-duration limits, concurrency, repeat bounds,
    intended gates, and the existing authorization for writes and tool execution.
    `:allow-writes t` must be supplied explicitly to start writable workflows.
-   For an autonomous workflow, set `:allow-unconfirmed-tools t` in its
-   definition or pass it at startup. An explicit nil at startup overrides the
-   workflow setting. Preserve requested approval gates. If an outside read
-   still prompts, check the [worker's loaded packages](runtime-integrations.md#gptel-agent-presets-and-nested-work)
-   and any independent tool hooks.
+   Check both [tool approval settings](#tool-approvals), the
+   [worker's loaded packages](runtime-integrations.md#gptel-agent-presets-and-nested-work)
+   and any independent tool policies. Keep user-requested gates in place.
 6. For durable work use a named workflow, stable explicit IDs, readable Lisp
    blackboard/context data, and named context functions. Keep its definition file
    and dependencies available for restoration. Inspect existing retained runs or
@@ -54,7 +53,8 @@ does not validate actual presets, credentials, tool capabilities, or artifacts.
 `gptel-runner-start` takes a workflow symbol, workflow object, or anonymous root
 node plus keywords `:goal`, `:workspace`, `:inputs`, `:driver`, `:max-calls`, `:max-requests`,
 `:max-duration` (seconds), `:max-concurrency`, `:context`, `:decision-memory`,
-`:persist`, `:completion` (default `'handoff`), `:allow-writes`, `:allow-unconfirmed-tools`, and `:callback`.
+`:persist`, `:completion` (default `'handoff`), `:allow-writes`,
+`:allow-unconfirmed-tools`, `:auto-approve-tools`, and `:callback`.
 Unknown keywords may be silently ignored; use the supported options above.
 Anonymous roots cannot be durably paused or saved. Omitted budget limits inherit
 workflow defaults; otherwise nil means unlimited. Omitted workspace inherits the
@@ -82,7 +82,7 @@ against the actual task, not permission to increase an existing allowance.
        :goal "Add resumable import; preserve the current CLI"
        :workspace my-project-root :context my-brief :driver my-driver
        :max-calls 14 :max-requests 60 :max-duration 1800 :max-concurrency 1
-       :allow-writes t :allow-unconfirmed-tools t
+       :allow-writes t
        :decision-memory t :persist t :callback #'my/pipeline-finished))
 (setq my-run-id (gptel-runner-run-id my-run))
 ```
@@ -149,6 +149,7 @@ Inspect only the evidence needed for the next decision:
 | Historical/current calls | `(gptel-runner-run-calls my-run)`; select by `gptel-runner-call-id` and `gptel-runner-node-id` of `gptel-runner-call-node` |
 | Selected call details | `gptel-runner-call-state`, `-workspace`, `-prompt`, `-result`, `-error`, `-request-attempt`, `-iteration`, `-buffer` accessors |
 | Failure chronology | `(gptel-runner-run-events my-run)`; select recent relevant events using `gptel-runner-event-type`, `-node-id`, `-call-id`, `-data` |
+| Main outcome versus reporting | `(gptel-runner-finalization-outcome my-run)` gives `:phase`, `:body` and, on completion, `:result` |
 
 The named-value, node outcome/state/result/error, and artifact readers also
 accept a refreshed background invocation record. They do not restore executable
@@ -156,7 +157,10 @@ state. Local lifecycle controls below still require the owning run; use job
 commands for remote mutations. Do not scan calls or raw state tables to recreate
 the current node's outcome.
 
-Calls/events are in chronological order. Historical failed calls can remain after
+Calls/events are in chronological order. After loading a snapshot, the event
+journal includes retained node messages and new events, not a complete replay.
+Use saved node outcomes, chat calls and collected history to check earlier
+work. Historical failed calls can remain after
 successful recovery. Consult the current node/run state, latest relevant call,
 round history, and input versions together. A displayed call may be `succeeded`
 while the run is `blocked` because its valid review triggered `:stop-when`.
@@ -185,6 +189,31 @@ workspace, and recorded verification. An old passing value, nonempty report,
 successful provider response, or stopped stream is insufficient. Say what remains
 unverified; fake-driver success establishes control flow only.
 
+## Tool approvals
+
+The local dashboard includes pending requests from child conversations.
+Use `? y` on a node to inspect the requesting chat, arguments and scope.
+Approve only the selected requests, or use `a` inside the review for all
+requests currently displayed on that node. With compatible Agent versions,
+remembering a folder grants that conversation revocable outside access.
+
+| Setting | Effect |
+| --- | --- |
+| Both flags nil (default) | Keep usual tool confirmations and file reviews |
+| `:allow-unconfirmed-tools t` | Skip ordinary confirmations and allow supervised outside reads with compatible Agent versions. Outside writes still need approval or an applicable grant. |
+| `:auto-approve-tools t` | Approve pending and future requests across the run, including commands, outside edits, delegated agents and discussions. New edits can skip file review. Existing review queues remain. |
+
+Use the broader modes only with matching authorization. Neither mode bypasses
+argument policies, answers questions, releases a human gate, or supplies
+`:allow-writes t`. An explicit nil at launch overrides the corresponding
+workflow option. During execution, `? u` toggles automatic approval, as does
+`u` inside the tool review. From Lisp inspect
+`(gptel-runner-auto-approve-tools-p my-run)` and use
+`(gptel-runner-set-auto-approve-tools my-run t)` or pass nil to disable it.
+Enabling can immediately dispatch tools. Disabling affects future requests.
+Automatic approval survives a pause and checkpoint but expires at a terminal
+outcome, including a budget failure. Check the setting again after extension.
+
 ## Choose the operation
 
 Use the current state and the cause of interruption. In the dashboard shortcuts
@@ -205,7 +234,7 @@ recording decisions, interactive wrappers use the selected dashboard row.
 | Start over after a terminal outcome | `(gptel-runner-rerun run &key in-place reset-budget callback)` | `R` creates an independent run. Retain the returned run. |
 | Revise the goal after a terminal outcome | `(gptel-runner-continue run observation &key context reset-budget additional-requests additional-calls additional-duration callback)` | `c` starts a new cycle after success or resumes the checkpoint otherwise. |
 | Add run capacity while running/paused, or recover run-budget failure | `(gptel-runner-extend run &key additional-requests additional-calls additional-duration callback)` | `b`, `gptel-runner-dashboard-extend-run`; cumulative use retained |
-| Recover an exhausted repeat in a failed run | `(gptel-runner-extend-repeat run node-id additional-iterations &key additional-requests additional-calls additional-duration callback)` | Evaluate Lisp; no dedicated repeat-extension menu command |
+| Recover an exhausted repeat in a failed run | `(gptel-runner-extend-repeat run node-id additional-iterations &key additional-requests additional-calls additional-duration callback)` | `b` prompts for additional iterations and optional run capacity |
 | Cancel one call / whole run | `(gptel-runner-abort-call call &optional reason)` / `(gptel-runner-abort-run run &optional reason)` | `k` / `K`, `gptel-runner-dashboard-abort-call` / `-abort-run` |
 | Save without pausing / load without dispatch | `(gptel-runner-save-run run &optional file)` / `(gptel-runner-load-run file &optional callback driver)` | `s` / `l`, `gptel-runner-dashboard-save-run` / `-load-snapshot` |
 | Remove retained terminal/paused run | `(gptel-runner-forget-run run &optional delete-snapshot)` | `x`, `gptel-runner-dashboard-forget-run`; check completed save first |
@@ -254,6 +283,15 @@ the existing node conversations. A prior provider request cannot be resumed.
 See [save and restore](#save-and-restore) for older snapshot formats.
 
 ## Retry and changed goals
+
+For an interrupted stream, wait for the automatic retries shown on the
+dashboard. Runner checks completion even on HTTP 200, keeps completed tool
+results and discards incomplete proposals. A retry of that request need not
+repeat finished tools. Starting a new call at the checkpoint can repeat
+side effects. Inspect the chat and workspace first. After retries run out,
+use `? t` for the failed checkpoint or `? b` if capacity is exhausted.
+Shorten the output or adjust the provider limit for a token cutoff. Inspect
+refusals and filtering before trying again.
 
 First fix the cause and check whether artifacts/inputs are still valid. For a
 blocked review whose implementation remains valid, this example retries only the
@@ -331,6 +369,32 @@ retaining limits; it is a new allowance, not free recovery. Continue does not
 increase an exhausted repeat limit. Do not use a new run or reset to hide exhaustion.
 
 ## Budget and repeat extension
+
+Inspect `(gptel-runner-run-terminal-data my-run)` and the current node
+outcomes before choosing an operation. The dashboard's iteration column is
+the call's round number. `gptel-runner-iteration` counts completed rounds.
+
+| Evidence | What to do |
+| --- | --- |
+| `:type budget` with `:kind requests`, `calls` or `duration` | Use `? b` or `gptel-runner-extend` for every exhausted run limit. A failed provider attempt using the last capacity also needs an extension. |
+| `:type iteration-budget` with `:node-id` and `:max` | Use `? b` or `gptel-runner-extend-repeat` on the failed repeat. Supply run-level additions in the same operation if needed. |
+| `blocked` or `stalled` | Resolve the blocker or lack of progress and choose a suitable retry point. Adding iterations alone does not address these outcomes. |
+
+On exhaustion an ordinary sequence skips later nodes. The root
+[finalizer](runner-api.md#bounded-run-finalization) defaults to
+`:on-budget-exhausted 'defer`. The run fails immediately and
+`:result (:state skipped :value budget-exhausted)` records why reporting
+did not start. Extend the existing run to preserve accepted work. If the
+wrapper explicitly uses `'finalize`, the run can show `running` while a
+partial report is produced with its own fixed budget. Check `:body` to see
+the original outcome. Wait for finalization to finish before extending.
+
+For example, if review needs another send after reaching 240 requests
+during round 6 of 8, add requests. Runner retries the review step within
+round 6. If all 8 rounds
+finish without a pass, add iterations instead. A pass in round 8 succeeds.
+Older snapshots may lack the repeat ID. If multiple repeats match, verify
+the failed path and use the explicit Lisp API.
 
 Use positive additions; calls/requests/iterations require integers, duration is
 seconds. Nil limits stay unlimited. For authorized additional capacity:

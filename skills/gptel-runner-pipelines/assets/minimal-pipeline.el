@@ -4,9 +4,11 @@
 ;; Discover a compatible preset and replace the placeholder below before a live
 ;; run.  Loading registers definitions only.  Add stages only for actual work.
 ;; (gptel-runner-start 'grp-minimal :goal "Explain the importer"
-;;                     :workspace "/path/to/project/" :allow-unconfirmed-tools t)
+;;                     :workspace "/path/to/project/")
+;; Keep normal tool confirmations unless the user authorizes an override.
 ;; The reader uses RunnerHandoff to submit the text stored under 'analysis.
-;; The Elisp publisher reads that value and writes the report.
+;; The Elisp publisher runs only after a successful inspection and writes the
+;; report. A failed inspection can be resumed before anything is published.
 ;; An ordinary reply leaves the reader's chat open for feedback or acceptance.
 ;; Add :persist t to the start options for automatic runner-owned checkpoints.
 ;; The same definition can be loaded by a job init.

@@ -10,7 +10,7 @@ After changing this option, reload this file before starting a new run.
 Existing node chats keep their own model settings."
   :type '(alist :key-type (choice (const plan) (const dev) (const review)
                                   (const summarizer))
-                :value-type (list (string :tag "Backend") (symbol :tag "Model")))
+               :value-type (list (string :tag "Backend") (symbol :tag "Model")))
   :group 'gptel-runner)
 
 (defun myproject/plan-implement-review-preset (name parent role)
@@ -32,11 +32,16 @@ Existing node chats keep their own model settings."
 (defconst myproject/pir-review-schema
   (let ((schema (copy-tree gptel-runner-review-schema)))
     (plist-put schema :required
-               ["verdict" "summary" "issues" "route" "requirements_verified"])
+               ["verdict" "summary" "issues" "route" "requirements_verified" "commit_messages"])
     (plist-put schema :properties
                (append (plist-get schema :properties)
                        '(:route (:enum ["none" "fix" "replan"])
-                         :requirements_verified (:type "boolean"))))))
+                         :requirements_verified (:type "boolean")
+                         :commit_messages
+                         (:type "array" :items
+                          (:type "object" :required ["repo" "subject" "body"]
+                           :properties (:repo (:type "string") :subject (:type "string")
+                                        :body (:type "string")))))))))
 
 (defun myproject/pir-json (text)
   (json-parse-string text :object-type 'plist :array-type 'array
@@ -52,11 +57,26 @@ Existing node chats keep their own model settings."
       (error "Plan requires status, nonempty plan text, a paths array, and boolean commit"))
     plan))
 
+(defun myproject/pir-commit-message (entry)
+  "Validate a review ENTRY and format its Git message."
+  (let ((repo (plist-get entry :repo))
+        (subject (plist-get entry :subject))
+        (body (plist-get entry :body)))
+    (unless (and (stringp repo) (not (string-empty-p repo))
+                 (stringp subject) (not (string-empty-p (string-trim subject)))
+                 (not (string-match-p "[[:cntrl:]]" subject))
+                 (not (string-match-p "Implement reviewed changes\\|run-[[:xdigit:]]+-[0-9]+" subject))
+                 (stringp body) (not (string-search (string 0) body)))
+      (error "Each commit needs a repo, a specific single-line subject without a run ID, and a string body"))
+    (string-trim-right (concat (string-trim subject) "\n\n" (string-trim body)))))
+
 (defun myproject/pir-parse-review (text)
   (let* ((raw (myproject/pir-json text))
          (review (gptel-runner-parse-review text))
          (route (plist-get raw :route))
-         (verified (plist-get raw :requirements_verified)))
+         (verified (plist-get raw :requirements_verified))
+         (messages (plist-get raw :commit_messages))
+         seen)
     (unless (and (memq verified '(t :false))
                  (pcase (plist-get review :verdict)
                    ('pass (and (equal route "none") (eq verified t)
@@ -67,6 +87,14 @@ Existing node chats keep their own model settings."
                                  (plist-get review :issues)))
                    ('blocked (equal route "none"))))
       (error "Inconsistent review: pass requires verified requirements and only suggestions; revise requires findings and fix/replan; blocked uses route none"))
+    (unless (and (vectorp messages)
+                 (or (eq (plist-get review :verdict) 'pass) (zerop (length messages))))
+      (error "Provide a commit_messages array, empty unless the review passes"))
+    (cl-loop for entry across messages do
+      (myproject/pir-commit-message entry)
+      (when (member (plist-get entry :repo) seen)
+        (error "Duplicate commit message for %s" (plist-get entry :repo)))
+      (push (plist-get entry :repo) seen))
     review))
 
 (defconst myproject/pir-preflight-schema
@@ -180,11 +208,13 @@ Existing node chats keep their own model settings."
        (file-truename (string-trim-right
                        (myproject/pir-git root "rev-parse" "--show-toplevel") "\n"))))))
 
-(defun myproject/pir-repo-state (repo)
-  "Return HEAD, branch, and exact staged/unstaged/untracked fingerprints at REPO."
-  (let ((status (myproject/pir-git repo "status" "--porcelain=v2" "-z"
-                                    "--branch" "--no-ahead-behind" "--no-renames"
-                                    "--untracked-files=all" "--ignore-submodules=none"))
+(defun myproject/pir-repo-state (repo paths)
+  "Fingerprint only the explicit REPO-relative files in PATHS, plus Git metadata."
+  ;; An empty pathspec would ask Git about the entire worktree.
+  (unless paths (error "No task paths for %s" repo))
+  (let ((status (apply #'myproject/pir-git repo "status" "--porcelain=v2" "-z"
+                       "--branch" "--no-ahead-behind" "--no-renames"
+                       "--untracked-files=all" "--ignore-submodules=none" "--" paths))
         head branch dirty)
     (dolist (record (split-string status (string 0) t))
       (cond
@@ -193,11 +223,13 @@ Existing node chats keep their own model settings."
        ((string-prefix-p "# " record) nil)
        ((string-prefix-p "? " record)
         (let ((path (substring record 2)))
-          (push (list path "?" (myproject/pir-file-state (expand-file-name path repo))) dirty)))
+          (when (member path paths)
+            (push (list path "?" (myproject/pir-file-state (expand-file-name path repo))) dirty))))
        ((string-match "\\`1 \\([^ ]+\\) N\\.\\.\\. \\(?:[^ ]+ \\)\\{5\\}\\(\\(?:.\\|\n\\)+\\)\\'" record)
         (let ((path (match-string 2 record)))
-          (push (list path (substring record 0 (match-beginning 2))
-                      (myproject/pir-file-state (expand-file-name path repo))) dirty)))
+          (when (member path paths)
+            (push (list path (substring record 0 (match-beginning 2))
+                        (myproject/pir-file-state (expand-file-name path repo))) dirty))))
        (t (error "Unsupported Git state in %s (e.g. conflict or changed submodule)" repo))))
     (unless (and head branch (not (member head '("(initial)"))))
       (error "Repository must have a starting commit: %s" repo))
@@ -221,7 +253,7 @@ Existing node chats keep their own model settings."
          (workspace (gptel-runner-run-workspace run))
          (repos (copy-tree (gptel-runner-get run 'repo-baselines)))
          (files (copy-tree (gptel-runner-get run 'file-baselines)))
-         targets)
+         additions targets)
     ;; A new planning handoff needs fresh preflight evidence, even on a replan.
     (gptel-runner-put run 'preflight nil)
     (when (equal (plist-get plan :status) "ready")
@@ -230,26 +262,57 @@ Existing node chats keep their own model settings."
                (repo (myproject/pir-repo file)))
           (when (and repo (not (or (equal workspace repo) (file-in-directory-p repo workspace))))
             (error "Launch from the repository root or a common parent: %s" repo))
-          (when (and repo (not (assoc repo repos)))
-            (push (cons repo (myproject/pir-repo-state repo)) repos))
           (unless (assoc path files)
+            (when repo
+              (push (file-relative-name file repo) (alist-get repo additions nil nil #'equal)))
             (push (cons path (myproject/pir-file-state file)) files))
           (push (cons path repo) targets)))
+      ;; Replanning can admit a dirty file in an already known repository.
+      ;; Preserve earlier targets' baselines and the original HEAD and branch.
+      (pcase-dolist (`(,repo . ,paths) additions)
+        (let ((state (myproject/pir-repo-state repo paths))
+              (baseline (assoc repo repos)))
+          (if baseline
+              (setf (plist-get (cdr baseline) :dirty)
+                    (append (plist-get state :dirty)
+                            (cl-remove-if (lambda (entry) (member (car entry) paths))
+                                          (plist-get (cdr baseline) :dirty))))
+            (push (cons repo state) repos))))
       (gptel-runner-put run 'repo-baselines repos)
       (gptel-runner-put run 'file-baselines files)
       (gptel-runner-put run 'targets (nreverse targets))
       (gptel-runner-put run 'accepted-plan plan))
     (plist-get plan :status)))
 
+(defun myproject/pir-repo-paths (run repo)
+  "Return RUN's current task files relative to REPO."
+  (let ((workspace (gptel-runner-run-workspace run)))
+    (cl-loop for (path . root) in (gptel-runner-get run 'targets)
+             when (equal repo root)
+             collect (file-relative-name (expand-file-name path workspace) repo))))
+
+(defun myproject/pir-task-baselines (run)
+  "Limit saved baselines to the current plan, including on older snapshots."
+  (cl-loop with baselines = (gptel-runner-get run 'repo-baselines)
+           for repo in (delete-dups (delq nil (mapcar #'cdr (gptel-runner-get run 'targets))))
+           for state = (or (cdr (assoc repo baselines)) (error "Missing Git baseline for %s" repo))
+           for paths = (myproject/pir-repo-paths run repo)
+           collect (list repo :paths paths :head (plist-get state :head)
+                         :branch (plist-get state :branch) :stashes (plist-get state :stashes)
+                         :dirty (cl-remove-if-not (lambda (entry) (member (car entry) paths))
+                                                  (plist-get state :dirty)))))
+
 (defun myproject/pir-observe (run)
   "Compare the work against RUN's original baselines, without mutating Git."
   (let ((workspace (gptel-runner-run-workspace run))
         (targets (gptel-runner-get run 'targets))
+        (files (gptel-runner-get run 'file-baselines))
         (adopted (gptel-runner-get run 'adopted))
         repos shared problems)
-    (dolist (baseline (gptel-runner-get run 'repo-baselines))
+    (dolist (baseline (myproject/pir-task-baselines run))
       (let* ((repo (car baseline)) (before (cdr baseline))
-             (now (myproject/pir-repo-state repo))
+             (paths (plist-get before :paths))
+             (now (myproject/pir-repo-state repo paths))
              (old (plist-get before :dirty)) (dirty (plist-get now :dirty))
              selected)
         (unless (and (equal (plist-get before :head) (plist-get now :head))
@@ -258,13 +321,10 @@ Existing node chats keep their own model settings."
         (unless (equal (plist-get before :stashes) (plist-get now :stashes))
           (push (format "Stash list changed in %s; verify restoration before delivery (current refs: %S)"
                         repo (plist-get now :stashes)) problems))
-        (dolist (name (delete-dups (append (mapcar #'car old) (mapcar #'car dirty))))
+        (dolist (name paths)
           (let* ((path (file-relative-name (expand-file-name name repo) workspace))
-                 (prior (assoc name old)) (current (assoc name dirty))
-                 (target (assoc path targets)))
+                 (prior (assoc name old)) (current (assoc name dirty)))
             (cond
-             ((not (equal repo (cdr target)))
-              (unless (equal prior current) (push (format "Out-of-scope change: %s" path) problems)))
              ((and prior (not (member path adopted)))
               (unless (equal prior current)
                 (push (format "Existing work changed without adoption or verified restoration: %s" path) problems)))
@@ -277,32 +337,24 @@ Existing node chats keep their own model settings."
         (unless (equal (cdr target) (myproject/pir-repo file))
           (push (format "Repository ownership changed: %s" path) problems))
         (unless (cdr target)
-          (push (list path (cdr (assoc path (gptel-runner-get run 'file-baselines))) state) shared))
+          (push (list path (cdr (assoc path files)) state) shared))
         (when (and (cdr target)
-                   (not (equal state (cdr (assoc path (gptel-runner-get run 'file-baselines)))))
+                   (not (equal state (cdr (assoc path files))))
                    (let ((name (file-relative-name file (cdr target))))
                      (and (not (assoc name (plist-get (plist-get (cdr (assoc (cdr target) repos)) :state) :dirty)))
                           (string-empty-p (myproject/pir-git (cdr target) "ls-files" "-z" "--" name)))))
           (push (format "Changed file is not visible to Git: %s" path) problems))))
-    ;; A material replan may remove a path, but must not silently leave its
-    ;; already-modified non-Git contents behind outside the new scope.
-    (dolist (baseline (gptel-runner-get run 'file-baselines))
-      (unless (assoc (car baseline) targets)
-        (let ((file (myproject/pir-path workspace (car baseline))))
-          (when (and (not (myproject/pir-repo file))
-                     (not (equal (cdr baseline) (myproject/pir-file-state file))))
-            (push (format "Removed shared path still differs from its baseline: %s" (car baseline))
-                  problems)))))
     (list :repos (nreverse repos) :shared (nreverse shared) :problems (nreverse problems))))
 
 (defun myproject/pir-observe-round (run _node)
   (let* ((implementation (gptel-runner-get run 'implementation))
          (targets (gptel-runner-get run 'targets))
-         (adopted (delete-dups (append (gptel-runner-get run 'adopted)
-                                     (append (plist-get implementation :adopted) nil)))))
-    (dolist (path (append (plist-get implementation :adopted) nil))
-      (unless (and (assoc path targets) (cdr (assoc path targets)))
-        (error "Cannot adopt a path outside the current Git task scope: %s" path)))
+         (adopted (cl-remove-if-not (lambda (path) (cdr (assoc path targets)))
+                                    (gptel-runner-get run 'adopted))))
+    (cl-loop for path across (plist-get implementation :adopted) do
+      (unless (cdr (assoc path targets))
+        (error "Cannot adopt a path outside the current Git task scope: %s" path))
+      (cl-pushnew path adopted :test #'equal))
     (gptel-runner-put run 'adopted adopted)
     (let ((observed (myproject/pir-observe run)))
       (dolist (stash (append (plist-get implementation :unrestored_stashes) nil))
@@ -328,16 +380,19 @@ Existing node chats keep their own model settings."
   (not (plist-get (gptel-runner-get run 'observed) :problems)))
 
 (defun myproject/pir-round-result (run _node)
-  (cond ((not (myproject/pir-implementable-p run)) 'blocked)
-        ((not (myproject/pir-reviewable-p run)) 'blocked)
-        (t (let ((verdict (or (plist-get (gptel-runner-node-result run 'review) :verdict)
-                              (error "No valid current-round review"))))
-             (if (and (eq verdict 'pass)
-                      (not (equal (gptel-runner-get run 'observed) (myproject/pir-observe run))))
-                 (progn
-                   (gptel-runner-put run 'scope-blocker "Change set moved during review; pass not accepted")
-                   'blocked)
-               verdict)))))
+  (let* ((review (gptel-runner-node-result run 'review))
+         (verdict (plist-get review :verdict))
+         (observed (gptel-runner-get run 'observed)))
+    (gptel-runner-put run 'scope-blocker nil)
+    (cond
+     ((not (myproject/pir-implementable-p run)) 'blocked)
+     ((not (myproject/pir-reviewable-p run)) 'blocked)
+     ((not verdict) (error "No valid current-round review"))
+     ((not (eq verdict 'pass)) verdict)
+     ((not (equal observed (myproject/pir-observe run)))
+      (gptel-runner-put run 'scope-blocker "Change set moved during review; pass not accepted")
+      'blocked)
+     (t 'pass))))
 
 (defun myproject/pir-passed-p (run)
   (eq (gptel-runner-node-result run 'round-result) 'pass))
@@ -376,17 +431,36 @@ Existing node chats keep their own model settings."
         (funcall function)
       (delete-directory directory t))))
 
+(defun myproject/pir-commit-targets (run)
+  "Pair each reviewed repository ID with its trusted directory in RUN."
+  (unless (or (eq (gptel-runner-get run 'commit) :false)
+              (eq (plist-get (gptel-runner-get run 'accepted-plan) :commit) :false))
+    (cl-loop for (repo . state) in (plist-get (gptel-runner-get run 'observed) :repos)
+             when (plist-get state :selected)
+             collect (cons (directory-file-name
+                            (file-relative-name repo (gptel-runner-run-workspace run)))
+                           repo))))
+
+(defun myproject/pir-reviewed-messages (run targets)
+  "Match the current review to all TARGETS before committing anything in RUN."
+  (let ((messages (plist-get (gptel-runner-node-result run 'review) :commit_messages)))
+    (unless (= (length messages) (length targets))
+      (error "Retry review with one commit message per repository: %S" (mapcar #'car targets)))
+    (cl-loop for (id . repo) in targets
+             for entry = (seq-find (lambda (item) (equal (plist-get item :repo) id)) messages)
+             unless entry do (error "Retry review with a commit message for %s" id)
+             collect (cons repo (myproject/pir-commit-message entry)))))
+
 (defun myproject/pir-deliver (run _node)
   "Recheck the reviewed state and commit only selected paths when enabled."
   (let* ((reviewed (gptel-runner-get run 'observed))
          (now (myproject/pir-observe run))
-         (plan (gptel-runner-get run 'accepted-plan))
          candidates)
     (unless (and (myproject/pir-passed-p run) (not (plist-get now :problems))
                  (equal reviewed now))
       (error "Change set moved after review; no commits made by this delivery attempt"))
-    (unless (or (eq (gptel-runner-get run 'commit) :false)
-                (eq (plist-get plan :commit) :false))
+    (when-let* ((targets (myproject/pir-commit-targets run))
+                (messages (myproject/pir-reviewed-messages run targets)))
       ;; Check every candidate before the first irreversible operation.
       (dolist (entry (plist-get now :repos))
         (let ((repo (car entry)) (state (plist-get (cdr entry) :state))
@@ -406,14 +480,13 @@ Existing node chats keep their own model settings."
                   candidates))))
       (dolist (candidate (sort candidates (lambda (a b) (string< (car a) (car b)))))
         (pcase-let ((`(,repo ,state ,paths ,tree) candidate))
-          (unless (equal state (myproject/pir-repo-state repo))
+          (unless (equal state (myproject/pir-repo-state repo (myproject/pir-repo-paths run repo)))
             (error "Repository changed since preflight: %s" repo))
           (myproject/pir-with-index
            (lambda ()
              (unless (equal tree (myproject/pir-commit-tree repo paths))
                (error "Candidate tree changed since preflight in %s" repo))
-             (myproject/pir-git repo "commit" "-m"
-                               (format "Implement reviewed changes (%s)" (gptel-runner-run-id run)))))
+             (myproject/pir-git repo "commit" "-m" (cdr (assoc repo messages)))))
           (let ((head (string-trim (myproject/pir-git repo "rev-parse" "HEAD"))))
             (gptel-runner-put run 'commits
                               (append (gptel-runner-get run 'commits) (list (cons repo head))))
@@ -427,9 +500,12 @@ Existing node chats keep their own model settings."
     (gptel-runner-get run 'commits)))
 
 (defun myproject/pir-brief (run node)
-  (format "Goal: %s\nWorkspace: %s\nRound: %d\n"
-          (gptel-runner-run-goal run) (gptel-runner-node-workspace run node)
-          (1+ (gptel-runner-iteration run 'review-cycle))))
+  (let ((completed (gptel-runner-iteration run 'review-cycle)))
+    (format "Goal: %s\nWorkspace: %s\n%s\n"
+            (gptel-runner-run-goal run) (gptel-runner-node-workspace run node)
+            (if (eq (gptel-runner-node-id node) 'summarize)
+                (format "Completed rounds: %d" completed)
+              (format "Round: %d\nIf you cannot resolve a blocker, ask the user how to proceed before stopping or handing off." (1+ completed))))))
 
 (defun myproject/plan-prompt (run node)
   (concat (myproject/pir-brief run node)
@@ -454,22 +530,35 @@ Existing node chats keep their own model settings."
   (concat (myproject/pir-brief run node)
           (format "Accepted plan: %S\nValidated paths and their repo roots (nil means shared/non-Git): %S\nStarting Git state: %S\nPre-edit verification: %S\nPrevious review: %S\nRecorded decisions: %S\n"
                   (gptel-runner-get run 'accepted-plan) (gptel-runner-get run 'targets)
-                  (gptel-runner-get run 'repo-baselines) (gptel-runner-get run 'preflight)
+                  (myproject/pir-task-baselines run) (gptel-runner-get run 'preflight)
                   (gptel-runner-get run 'review) (gptel-runner-decisions run))
-          "Implement only the accepted scope and run the required checks. Use TDD where it fits. Stop for unresolved consequential choices; do not silently expand scope. Do not commit, push, or stage task edits. For one repo work directly. For multiple repos load the managed-discussions skill; open one Discussion per affected repo using its real checkout as directory, no worktree, and an implementation-capable gptel-agent preset. Start independent repos in parallel with no fixed discussion-count cap; sequence actual dependencies. Reuse an existing discussion on revisions when available. Give each child a self-contained assignment with its paths, baseline, accepted contracts, dependencies and mandatory checks. Keep one writer per repo; you own shared non-Git paths. Do not allow children to commit, push, or spawn another layer of repo writers. Require DiscussionReport with changed paths, checks and results, contract changes, and blockers. Use DiscussionControl to coordinate and verify settled work; silence is not success. Verify the combined changes and cross-repo behavior. If delegation is unavailable, work directly where safe; never take over from a started child until it has stopped editing and you have inspected its effects.\n"
-          "Preserve unrelated changes; adopt clearly related existing edits only when you can identify them for independent review. Ask if related and unrelated edits cannot be separated confidently. Only if unrelated work obstructs implementation or required checks, you may use a targeted named stash with explicit literal paths. Before stashing, verify you can preserve staged and untracked work and restore safely; otherwise ask. Record the exact stash object ID immediately in the chat and report, and restore without dropping until restoration (including index state) is confirmed. After confirming restoration, remove only the exact stash you created; do not touch pre-existing stash entries. Never use a broad stash, reset, or clean to recover. If restoration conflicts, stop and report the exact stash and affected paths; do not commit.\n"
+          "Implement only the accepted scope and run the required checks. Use TDD where it fits. Ask the user about unresolved consequential choices. Do not silently expand scope. Do not commit, push, or stage task edits. For one repo work directly. For multiple repos load the managed-discussions skill; open one Discussion per affected repo using its real checkout as directory, no worktree, and an implementation-capable gptel-agent preset. Start independent repos in parallel with no fixed discussion-count cap; sequence actual dependencies. Reuse an existing discussion on revisions when available. Give each child a self-contained assignment with its paths, baseline, accepted contracts, dependencies and mandatory checks. Keep one writer per repo; you own shared non-Git paths. Do not allow children to commit, push, or spawn another layer of repo writers. Require DiscussionReport with changed paths, checks and results, contract changes, and blockers. Use DiscussionControl to coordinate and verify settled work; silence is not success. Verify the combined changes and cross-repo behavior. If delegation is unavailable, work directly where safe; never take over from a started child until it has stopped editing and you have inspected its effects.\n"
+          "Preserve unrelated changes. Before handoff, verify that any pre-existing work you changed, including untracked files, was safely restored or explicitly adopted for review. Adopt only clearly related work. Ask if unsure. Only if unrelated work obstructs implementation or required checks, you may use a targeted named stash with explicit literal paths. Before stashing, verify you can preserve staged and untracked work and restore safely; otherwise ask. Record the exact stash object ID immediately in the chat and report, and restore without dropping until restoration (including index state) is confirmed. After confirming restoration, remove only the exact stash you created; do not touch pre-existing stash entries. Never use a broad stash, reset, or clean to recover. If restoration conflicts, ask the user how to proceed, identifying the stash and affected paths. Do not commit.\n"
           "Send RunnerHandoff JSON with report (changes, tests with actual results and limits, integration, and any stash/restoration details) and adopted (workspace-relative paths whose existing edits are explicitly proposed for inclusion; [] if none). Include unrestored_stashes as an array of repo and exact stash references still needing restoration ([] if none). A file containing unrelated hunks is not safe to adopt wholesale."))
 
 (defun myproject/review-prompt (run node)
   (concat (myproject/pir-brief run node)
-          (format "Accepted plan and acceptance criteria: %S\nBaseline: %S\nObserved candidate paths and fingerprints: %S\nExplicitly adopted paths: %S\nImplementation report: %S\n"
-                  (gptel-runner-get run 'accepted-plan) (gptel-runner-get run 'repo-baselines)
+          (format "Commit repository IDs: %s\n"
+                  (json-serialize (vconcat (mapcar #'car (myproject/pir-commit-targets run)))))
+          "On pass, write one commit_messages entry per listed ID. Copy the ID exactly into repo. Read the actual reviewed diff for that repository and follow its commit conventions. Write a concise, specific subject naming the behavior changed. Use the body to explain why it changed or a non-obvious constraint, or an empty string if the subject suffices. Preserve a relevant ticket reference when supplied. Omit run IDs, generic summaries and claims about other repositories. For revise, blocked, or no listed IDs, return commit_messages as []. Do not stage or commit anything.\n"
+          (format "Accepted plan and acceptance criteria: %S\nBaseline: %S\nObserved candidate paths and fingerprints: %S\nExplicitly adopted paths: %S\nPreflight: %S\nImplementation report: %S\n"
+                  (gptel-runner-get run 'accepted-plan) (myproject/pir-task-baselines run)
                   (gptel-runner-get run 'observed) (gptel-runner-get run 'adopted)
-                  (gptel-runner-get run 'implementation))
-          "Independently inspect the actual per-repo HEAD-to-worktree and staged changes, untracked files and non-Git paths; verify that adopted changes are related and no unrelated hunks are included. Verify applicable AGENTS.md and mandatory checks per affected scope. Review the exact candidate (working-tree versions, not only the index), including cross-repo compatibility. Do not write. For this workflow, replace the fixed five-specialist routine with risk-based delegation: review small changes directly; delegate only relevant aspects for high-risk changes. Return JSON via RunnerHandoff. Pass requires requirements_verified=true and no issue except severity suggestion; use route none. For fixable findings use revise and route fix; use revise and route replan only for changes to accepted decisions, public contracts, or scope. Use blocked/none for missing external prerequisites or unavailable required verification. State evidence and uncertainty; do not treat a developer report as proof."))
+                  (gptel-runner-get run 'preflight) (gptel-runner-get run 'implementation))
+          "The complete change set for this review consists of :selected files in each repository and :shared non-Git targets. Limit Git diffs and status to those paths. Ignore all other working-tree and index changes, including build outputs. Do not inventory, classify, or block on them. Independently inspect the selected working-tree files against HEAD, including staged changes and new files. Verify adopted changes are related and no unrelated hunks are included. Flag missing work required by the ticket. Verify applicable AGENTS.md and mandatory checks per affected scope. Review the exact candidate (working-tree versions, not only the index), including cross-repo compatibility. Do not write. For this workflow, replace the fixed five-specialist routine with risk-based delegation: review small changes directly; delegate only relevant aspects for high-risk changes. Return JSON via RunnerHandoff. Pass requires requirements_verified=true and no issue except severity suggestion; use route none. For fixable findings use revise and route fix; use revise and route replan only for changes to accepted decisions, public contracts, or scope. Use blocked/none for missing external prerequisites or unavailable required verification. State evidence and uncertainty; do not treat a developer report as proof."))
+
+(defun myproject/pir-commit-records (run)
+  "Include the subject Git recorded in RUN, even if a hook edited it."
+  (cl-loop for (repo . hash) in (gptel-runner-get run 'commits)
+           collect (list :repo repo :hash hash
+                         :subject (ignore-errors
+                                    (string-trim-right
+                                     (myproject/pir-git repo "show" "-s" "--no-show-signature"
+                                                        "--format=%s" hash "--"))))))
 
 (defun myproject/summarizer-prompt (run node)
   (concat (myproject/pir-brief run node)
+          "For each completed commit, include its repository, hash and recorded Git subject when available. Do not list proposed messages as completed commits.\n"
           (format "Body outcome: %S\nCandidate plan: %S\nAccepted plan: %S\nPre-edit verification: %S\nRound status: %S\nScope blocker: %S\nObserved scope/changes: %S\nLatest implementation: %S\nLatest review: %S\nRound outputs: %S\nDecision log: %S\nCompleted commits (including partial delivery): %S\n"
                   (plist-get (gptel-runner-finalization-outcome run) :body)
                   (gptel-runner-get run 'candidate-plan) (gptel-runner-get run 'accepted-plan)
@@ -477,8 +566,8 @@ Existing node chats keep their own model settings."
                   (gptel-runner-get run 'observed)
                   (gptel-runner-get run 'implementation) (gptel-runner-get run 'review)
                   (gptel-runner-get run 'history) (gptel-runner-decisions run)
-                  (gptel-runner-get run 'commits))
-          "These are partial records, not a complete conversation. Report the actual outcome, evidence, changes and checks per repo, separately listing non-Git changes, unresolved issues, and any unrestored stash or commit failure. Verify live state read-only if needed. Leave unknown rationale unknown. Return the Org document via RunnerHandoff; do not write into the source workspace."))
+                  (myproject/pir-commit-records run))
+          "These are partial records, not a complete conversation. Report the actual outcome, evidence, changes and checks per repo, separately listing non-Git changes, unresolved issues, and any unrestored stash or commit failure. If scope checks prevented review, state that explicitly. Verify live state read-only if needed. Leave unknown rationale unknown. Return the Org document via RunnerHandoff; do not write into the source workspace."))
 
 (defun myproject/pir-publish (run _node)
   (gptel-runner-write-artifact run "engineering-task-record.org"
@@ -488,6 +577,7 @@ Existing node chats keep their own model settings."
     (:max-requests 240 :max-calls 64 :max-concurrency 2 :max-duration 14400)
   (gptel-runner-finalize
    :id 'delivery-report :max-duration 1200 :max-calls 3 :max-requests 30
+   :on-budget-exhausted 'defer
    :body
    (gptel-runner-sequence
     :id 'delivery

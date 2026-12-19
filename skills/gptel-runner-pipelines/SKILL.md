@@ -1,6 +1,6 @@
 ---
 name: gptel-runner-pipelines
-description: Design, test, run, and recover gptel-runner workflows in Emacs Lisp. Use for agent handoffs, Elisp steps, review loops, budgets, human gates, and saved local runs.
+description: Design, test, run, troubleshoot, and recover gptel-runner pipelines in Emacs Lisp. Use for agent handoffs, review loops, tool approvals, per-repository commits, deferred reports, budget extensions, and saved local runs.
 ---
 
 # Runner pipelines
@@ -34,6 +34,20 @@ needed. Keep definitions separate from live starts.
 - Bound calls, requests, duration and repeats. Validate verdicts before branching.
   Use `:pause-after t` for human review and a meaningful [progress key](references/runner-api.md#loops-joins-and-result-freshness)
   for revision loops.
+- Put delivery steps that require approval after the review loop in the same
+  sequence. For [Git delivery](references/runner-api.md#reviewed-git-delivery),
+  let the reviewer draft per-repository messages and verify the exact files
+  before committing. Keep success-only side effects out of `:finally`.
+
+## When a run hits a limit
+
+The default [root finalizer](references/runner-api.md#bounded-run-finalization)
+defers reporting on an exhausted request, call, duration, or iteration limit.
+The run fails immediately. Inspect the failure and use
+[dashboard `? b` or the matching extension API](references/operations.md#budget-and-repeat-extension)
+to resume with more capacity. Only set `:on-budget-exhausted 'finalize` when
+a partial report is wanted at exhaustion. A blocked or stalled review needs
+a different recovery decision.
 
 ## Run and verify
 
@@ -42,10 +56,11 @@ writers with `:workspace-mode 'write` and start with `:allow-writes t`.
 Runner serializes equal writer directories within a run. Provision separate
 worktrees or sequence overlapping edits.
 
-For authorized autonomous pipelines, default to `:allow-unconfirmed-tools t`.
-Explicit nil at startup restores normal confirmations. With Agent, this opt-in
-also permits outside reads. Respect tool policies, outside-write approvals
-and requested gates.
+Keep ordinary confirmations unless the task authorizes a broader setting.
+Distinguish [tool approval modes](references/operations.md#tool-approvals).
+`:allow-unconfirmed-tools t` can include outside reads. `:auto-approve-tools t`
+also covers outside edits and child requests. Tool policies and explicit gates
+still apply.
 
 Use [fake-driver tests](scripts/smoke-test.el) to check dispatched prompts,
 handoffs, outputs and failure paths without model calls. For

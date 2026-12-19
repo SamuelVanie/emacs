@@ -71,6 +71,8 @@
                              (list :value grp-test/pass))
     (let* ((run (grp-test/start driver workspace))
            (planner (car (gptel-runner-fake-driver-starts driver))))
+      (should-not (gptel-runner-auto-approve-tools-p run))
+      (should-not (plist-get (gptel-runner-run-options run) :allow-unconfirmed-tools))
       ;; Record a human choice before the dependent calls are prepared.
       (gptel-runner-record-decision
        run "D1: use existing SQLite store" "Atomic updates without another service")

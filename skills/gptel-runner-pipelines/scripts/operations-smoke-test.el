@@ -275,25 +275,69 @@
                       (plist-get (gptel-runner-event-data event) :reapplied-extension)))
                (gptel-runner-run-events run))))))
 
+(ert-deftest grp-ops-request-limit-defers-report-until-extension ()
+  (grp-ops/with-environment
+    (gptel-runner-fake-queue driver 'grp-planner '(:value "Plan"))
+    (gptel-runner-fake-queue driver 'grp-minimal-reader '(:value "Report"))
+    (let ((run (gptel-runner-start
+                (gptel-runner-finalize
+                 :id 'root :max-duration 30
+                 :body (gptel-runner-agent-step
+                        :id 'plan :agent 'grp-planner :prompt "Plan")
+                 :finally (gptel-runner-agent-step
+                           :id 'report :agent 'grp-minimal-reader :prompt "Report"))
+                :workspace workspace :driver driver :max-requests 0)))
+      (should (eq (gptel-runner-run-state run) 'failed))
+      (should (eq (gptel-runner-node-state run 'report) 'skipped))
+      (should-not (gptel-runner-fake-driver-starts driver))
+      (gptel-runner-extend run :additional-requests 1)
+      (should (eq (gptel-runner-run-state run) 'succeeded))
+      (should (equal (gptel-runner-node-result run 'report) "Report"))
+      (should (= (length (grp-test/prompts driver 'report)) 1)))))
+
+(ert-deftest grp-ops-opt-in-partial-report-preserves-failure ()
+  (grp-ops/with-environment
+    (let ((run (gptel-runner-start
+                (gptel-runner-finalize
+                 :id 'root :max-duration 30 :on-budget-exhausted 'finalize
+                 :body (gptel-runner-agent-step
+                        :id 'plan :agent 'grp-planner :prompt "Plan")
+                 :finally (gptel-runner-elisp-step
+                           :id 'report
+                           :function (lambda (r _node)
+                                       (plist-get (gptel-runner-finalization-outcome r)
+                                                  :body))))
+                :workspace workspace :driver driver :max-requests 0)))
+      (should (eq (gptel-runner-run-state run) 'failed))
+      (let ((body (gptel-runner-node-result run 'report)))
+        (should (eq (plist-get body :state) 'failed))
+        (should (eq (plist-get (plist-get body :value) :kind) 'requests))))))
+
 (ert-deftest grp-ops-repeat-extension-appends-history-without-changing-definition ()
   (grp-ops/with-environment
     (gptel-runner-defworkflow grp-ops-repeat (:max-calls 4)
-      (gptel-runner-repeat-until
-       :id 'cycle :max 1 :until (lambda (run) (equal (gptel-runner-get run 'review) "pass"))
-       :collect-keys '(review) :save-history-as 'history
-       :body (gptel-runner-agent-step :id 'review :agent 'grp-planner
-                                      :prompt "Review" :save-as 'review)))
+      (gptel-runner-finalize
+       :id 'root :max-duration 30
+       :body (gptel-runner-repeat-until
+              :id 'cycle :max 1 :until (lambda (r) (equal (gptel-runner-get r 'review) "pass"))
+              :collect-keys '(review) :save-history-as 'history
+              :body (gptel-runner-agent-step :id 'review :agent 'grp-planner
+                                             :prompt "Review" :save-as 'review))
+       :finally (gptel-runner-elisp-step
+                 :id 'report :function (lambda (r _node) (gptel-runner-get r 'history)))))
     (gptel-runner-fake-queue driver 'grp-planner '(:value "revise") '(:value "pass"))
     (let ((run (gptel-runner-start 'grp-ops-repeat :driver driver :workspace workspace)))
       (should (eq (gptel-runner-run-state run) 'failed))
+      (should (eq (gptel-runner-node-state run 'report) 'skipped))
       (should-error (gptel-runner-retry run) :type 'user-error)
       (gptel-runner-extend-repeat run 'cycle 1)
       (should (eq (gptel-runner-run-state run) 'succeeded))
       (should (= 2 (gptel-runner-iteration run 'cycle)))
       (should (= 2 (gptel-runner-budget-calls (gptel-runner-run-budget run))))
       (should (= 1 (plist-get (gptel-runner-node-properties
-                               (gptel-runner-workflow-root
-                                (gptel-runner-run-workflow run))) :max)))
+                               (gptel-runner-find-node run 'cycle)) :max)))
+      (should (equal (gptel-runner-node-result run 'report)
+                     (gptel-runner-get run 'history)))
       (should (equal '(1 2) (mapcar (lambda (entry) (plist-get entry :iteration))
                                    (gptel-runner-get run 'history)))))))
 
