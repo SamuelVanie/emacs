@@ -1125,7 +1125,9 @@ Find the repository here : [[https://github.com/magnars/multiple-cursors.el][mul
   (use-package ef-themes
     :straight t)
   (use-package standard-themes
-    :straight t)
+    :straight t
+    :config
+    (load-theme 'standard-light-tinted t))
   (use-package kaolin-themes
     :straight t
     :config
@@ -1137,8 +1139,7 @@ Find the repository here : [[https://github.com/magnars/multiple-cursors.el][mul
   (use-package solarized-theme
     :straight t
     :config
-    (setq solarized-use-more-italic t)
-    (load-theme 'solarized-flexoki-dark t))
+    (setq solarized-use-more-italic t))
   (use-package pierre-themes
     :straight (:host github :repo "shaneikennedy/pierre-themes.el" :files ("*.el")))
   (use-package foxglove-themes
@@ -2437,6 +2438,7 @@ Mode to interact with different llms in emacs.
     ;; (setq gptel-include-tool-results t)
     (setq gptel-include-reasoning nil)
     (setq gptel-track-media t)
+    (setq gptel-cache t)
     (setq gptel-org-convert-response nil)
     (setf (alist-get 'org-mode gptel-prompt-prefix-alist) "@user\n")
     (setf (alist-get 'org-mode gptel-response-prefix-alist) "@mayuri\n")
